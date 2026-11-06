@@ -22,6 +22,9 @@ import type { TaskLike } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import taskInteractiveFixture from "../../../tests/fixtures/har/task-interactive-1454.json";
+
+import { AgentPanelDemo, seedAgentDemo } from "./AgentPanelDemo";
+import { ReviewDemo } from "./ReviewDemo";
 import taskSequenceFixture from "../../../tests/fixtures/har/task-sequence-1456.json";
 
 /** Задача с несколькими условиями таргетинга — для проверки виджетов условий. */
@@ -259,7 +262,27 @@ function TaskCardMock({ selected, sequence }: { selected?: boolean; sequence?: b
   );
 }
 
+seedAgentDemo();
+
 export function Showcase() {
+  if (location.hash.startsWith("#agent")) {
+    return (
+      <main className="p-6">
+        <AgentPanelDemo />
+      </main>
+    );
+  }
+  if (location.hash === "#review") {
+    return (
+      <main className="p-6">
+        <ReviewDemo />
+      </main>
+    );
+  }
+  return <ShowcasePage />;
+}
+
+function ShowcasePage() {
   const [tab, setTab] = useState<"canvas" | "stats" | "packages">("canvas");
   const [type, setType] = useState<"enabled" | "disabled">("enabled");
   const [logic, setLogic] = useState<"and" | "or">("or");
@@ -426,6 +449,22 @@ export function Showcase() {
           <TaskCardMock selected />
           <TaskCardMock sequence />
         </div>
+      </Section>
+
+      <Section title="Панель агента">
+        <p className="text-subhead text-muted-foreground">
+          Чат на демо-данных: ход работы свёрнут до текущего шага, длинная ошибка админки — кратко.
+          Отдельно — showcase.html#agent.
+        </p>
+        <AgentPanelDemo />
+      </Section>
+
+      <Section title="Ревью задачи агента">
+        <p className="text-subhead text-muted-foreground">
+          Бриф из графика против сделанного агентом; приоритет поправлен человеком. Отдельно —
+          showcase.html#review.
+        </p>
+        <ReviewDemo />
       </Section>
 
       <Section title="Итог агента">

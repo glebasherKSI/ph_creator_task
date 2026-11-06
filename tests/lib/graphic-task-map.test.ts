@@ -262,7 +262,11 @@ describe("mapPhTaskToPlannerImport", () => {
         duration_minutes: 44640,
         infinite: false,
       },
-      targeting: { groups: ["2396"], groups_type: "enabled", groups_extra_type: "or", extra: "" },
+      targeting: {
+        group_conditions: [{ type: "enabled", extra_type: "or", list: ["2396"] }],
+        groups: ["2396"],
+        extra: "",
+      },
     });
     expect(item.name_frontend.ru).toBe("Экспресс-вечеринка");
     expect(item.ph_snapshot).toEqual(task);
@@ -297,20 +301,38 @@ describe("mapPhTaskToPlannerImport", () => {
     ]);
   });
 
-  it("группы: включая/исключая и логика списка — туда и обратно", () => {
+  it("несколько условий «Группы»: включая и исключая — туда и обратно", () => {
     const item = mapPhTaskToPlannerImport({
       id: 1,
-      conditions: [{ groups: { list: ["5", 7, "5"], type: "disabled", extra_type: "and" } }],
+      conditions: [
+        { groups: { list: ["5", 7, "5"], type: "enabled", extra_type: "and" } },
+        { no_bonus: true },
+        { groups: { list: ["9", "5"], type: "disabled", extra_type: "or" } },
+      ],
     });
     expect(item.targeting).toEqual({
-      groups: ["5", "7"],
-      groups_type: "disabled",
-      groups_extra_type: "and",
-      extra: "",
+      group_conditions: [
+        { type: "enabled", extra_type: "and", list: ["5", "7"] },
+        { type: "disabled", extra_type: "or", list: ["9", "5"] },
+      ],
+      groups: ["5", "7", "9"],
+      extra: "no_bonus: true",
     });
-    const draft = mapPlannerTaskToDraft({ targeting: item.targeting });
+    const groups = (
+      mapPlannerTaskToDraft({ targeting: item.targeting }).conditions as Condition[]
+    ).filter((entry) => "groups" in entry);
+    expect(groups).toEqual([
+      { groups: { type: "enabled", extra_type: "and", list: ["5", "7"] } },
+      { groups: { type: "disabled", extra_type: "or", list: ["9", "5"] } },
+    ]);
+  });
+
+  it("задание графика в старом формате — одно условие из groups/groups_type", () => {
+    const draft = mapPlannerTaskToDraft({
+      targeting: { groups: ["3"], groups_type: "disabled", groups_extra_type: "and" },
+    });
     expect(draft.conditions).toContainEqual({
-      groups: { type: "disabled", extra_type: "and", list: ["5", "7"] },
+      groups: { type: "disabled", extra_type: "and", list: ["3"] },
     });
   });
 
@@ -318,7 +340,7 @@ describe("mapPhTaskToPlannerImport", () => {
     const own = { groups: { type: "enabled", extra_type: "or", list: ["1"] } };
     const draft = mapPlannerTaskToDraft({
       conditions: [own],
-      targeting: { groups: ["2"], groups_type: "disabled" },
+      targeting: { group_conditions: [{ type: "disabled", list: ["2"] }] },
     });
     expect((draft.conditions as Condition[]).filter((entry) => "groups" in entry)).toEqual([own]);
     // без групп в таргетинге условия нет
@@ -337,9 +359,8 @@ describe("mapPhTaskToPlannerImport", () => {
       ],
     });
     expect(item.targeting).toEqual({
+      group_conditions: [],
       groups: [],
-      groups_type: "enabled",
-      groups_extra_type: "or",
       extra: "no_bonus: true",
     });
     expect(item.prerequisite_ph_ids).toEqual([]);

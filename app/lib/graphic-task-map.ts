@@ -450,6 +450,7 @@ const KNOWN_TARGETING_KEYS: ReadonlySet<string> = new Set([
   "groups",
   "groups_type",
   "groups_extra_type",
+  "group_conditions",
 ]);
 
 function isPresent(value: unknown): boolean {
@@ -745,37 +746,66 @@ function rewardPoints(value: unknown): number | null {
   return Number.isFinite(points) ? points : null;
 }
 
-/** Условие «Группы» PromoHub ↔ поля таргетинга графика (groups, groups_type, groups_extra_type). */
+/**
+ * Условие «Группы» PromoHub — повторяемое (dsl.duplicable_options): «включая A» и «исключая B»
+ * разом. В графике это targeting.group_conditions, groups — все их id.
+ */
+interface PlannerGroupCondition {
+  type: "enabled" | "disabled";
+  extra_type: "or" | "and";
+  list: string[];
+}
+
 interface PlannerGroupsTargeting {
+  group_conditions: PlannerGroupCondition[];
   groups: string[];
-  groups_type: "enabled" | "disabled";
-  groups_extra_type: "or" | "and";
+}
+
+function groupIds(list: unknown): string[] {
+  return asArray(list)
+    .map((id) => String(id ?? "").trim())
+    .filter((id, index, all) => id && all.indexOf(id) === index);
 }
 
 /** Без типа и логики — «включая» и «или», как по умолчанию в PromoHub. */
-function plannerGroups(list: unknown, type: unknown, extraType: unknown): PlannerGroupsTargeting {
+function groupCondition(raw: Record<string, unknown>): PlannerGroupCondition {
   return {
-    groups: asArray(list)
-      .map((id) => String(id ?? "").trim())
-      .filter((id, index, all) => id && all.indexOf(id) === index),
-    groups_type: type === "disabled" ? "disabled" : "enabled",
-    groups_extra_type: extraType === "and" ? "and" : "or",
+    type: raw.type === "disabled" ? "disabled" : "enabled",
+    extra_type: raw.extra_type === "and" ? "and" : "or",
+    list: groupIds(raw.list),
   };
 }
 
-/** Группы из таргетинга графика → условие groups, если в conditions его ещё нет. */
-function withPlannerGroupsCondition(
+function toGroupsTargeting(conditions: PlannerGroupCondition[]): PlannerGroupsTargeting {
+  const nonEmpty = conditions.filter((condition) => condition.list.length > 0);
+  return {
+    group_conditions: nonEmpty,
+    groups: groupIds(nonEmpty.flatMap((condition) => condition.list)),
+  };
+}
+
+/** Условия групп задания графика; сохранённые до group_conditions — одно условие плоско. */
+function plannerGroupConditions(targeting: Record<string, unknown>): PlannerGroupCondition[] {
+  const raw = Array.isArray(targeting.group_conditions)
+    ? targeting.group_conditions.map((item) => groupCondition(asObject(item)))
+    : [
+        groupCondition({
+          type: targeting.groups_type,
+          extra_type: targeting.groups_extra_type,
+          list: targeting.groups,
+        }),
+      ];
+  return toGroupsTargeting(raw).group_conditions;
+}
+
+/** Группы из таргетинга графика → условия groups, если в conditions их ещё нет. */
+function withPlannerGroupsConditions(
   conditions: unknown,
   targeting: Record<string, unknown>,
 ): unknown[] {
   const list = asArray(conditions);
-  const { groups, groups_type, groups_extra_type } = plannerGroups(
-    targeting.groups,
-    targeting.groups_type,
-    targeting.groups_extra_type,
-  );
-  if (!groups.length || list.some((entry) => "groups" in asObject(entry))) return list;
-  return [...list, { groups: { type: groups_type, extra_type: groups_extra_type, list: groups } }];
+  if (list.some((entry) => "groups" in asObject(entry))) return list;
+  return [...list, ...plannerGroupConditions(targeting).map((groups) => ({ groups }))];
 }
 
 /** Планировщик → тело локального черновика для формы и buildCreatePayload. */
@@ -807,7 +837,7 @@ export function mapPlannerTaskToDraft(task: unknown): TaskLike {
     main_bonus_group_id: null,
     secondary_bonus_group_id: null,
     conditions: mergeDefaultDraftConditions(
-      withPlannerGroupsCondition(source.conditions, asObject(source.targeting)),
+      withPlannerGroupsConditions(source.conditions, asObject(source.targeting)),
     ),
     hidden: false,
     state: "draft",
@@ -935,20 +965,19 @@ const DEFAULT_FLAG_KEYS: ReadonlySet<string> = new Set(
 );
 
 /**
- * Таргетинг PromoHub → поля графика. Условие «Группы» — в groups (включая/исключая, И/Или),
- * остальное, кроме связей и выключенных флагов по умолчанию, — текстом в extra.
+ * Таргетинг PromoHub → поля графика. Каждое условие «Группы» — в group_conditions
+ * (включая/исключая, И/Или), остальное, кроме связей и выключенных флагов по умолчанию, —
+ * текстом в extra.
  */
 function toPlannerTargeting(task: TaskLike): PlannerGroupsTargeting & { extra: string } {
-  let groups = plannerGroups([], null, null);
+  const groups: PlannerGroupCondition[] = [];
   const extra: string[] = [];
   for (const entry of asArray(task.conditions)) {
     for (const [key, value] of Object.entries(asObject(entry))) {
       if (key === "gamification_tasks") continue;
       if (DEFAULT_FLAG_KEYS.has(key) && value === false) continue;
       if (key === "groups") {
-        const raw = asObject(value);
-        const block = plannerGroups(raw.list, raw.type, raw.extra_type);
-        if (block.groups.length) groups = block;
+        groups.push(groupCondition(asObject(value)));
         continue;
       }
       extra.push(`${key}: ${JSON.stringify(value)}`);
@@ -957,7 +986,7 @@ function toPlannerTargeting(task: TaskLike): PlannerGroupsTargeting & { extra: s
   if (asArray(task.countries_lists).length) {
     extra.push(`countries_lists: ${JSON.stringify(task.countries_lists)}`);
   }
-  return { ...groups, extra: extra.join("\n") };
+  return { ...toGroupsTargeting(groups), extra: extra.join("\n") };
 }
 
 function textOrNull(value: unknown): string | null {

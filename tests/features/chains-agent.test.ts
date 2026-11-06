@@ -5,10 +5,12 @@ import type { AgentMessage, AgentStepReply } from "@/features/chains/agent-api";
 import type { TaskLike } from "@/lib/types";
 
 const createTask = vi.fn();
+const fetchTask = vi.fn();
+const updateTask = vi.fn();
 vi.mock("@/lib/task-api", () => ({
   fetchTasksPage: vi.fn(),
-  fetchTask: vi.fn(),
-  updateTask: vi.fn(),
+  fetchTask: (...args: unknown[]) => fetchTask(...args),
+  updateTask: (...args: unknown[]) => updateTask(...args),
   createTask: (...args: unknown[]) => createTask(...args),
 }));
 const logTaskEvent = vi.fn();
@@ -16,15 +18,29 @@ vi.mock("@/lib/task-events", () => ({
   logTaskEvent: (...args: unknown[]) => logTaskEvent(...args),
 }));
 const agentStep = vi.fn();
+const agentSummarize = vi.fn();
 const finishAgentRun = vi.fn();
+const getAgentSession = vi.fn();
 vi.mock("@/features/chains/agent-api", () => ({
   agentStep: (...args: unknown[]) => agentStep(...args),
+  agentSummarize: (...args: unknown[]) => agentSummarize(...args),
+  getAgentSession: (...args: unknown[]) => getAgentSession(...args),
   finishAgentRun: (...args: unknown[]) => finishAgentRun(...args),
 }));
 const notifyGraphicBackendCreated = vi.fn();
 vi.mock("@/features/chains/packages-actions", () => ({
   notifyGraphicBackendCreated: (...args: unknown[]) => notifyGraphicBackendCreated(...args),
   openPackageOnCanvas: vi.fn(),
+}));
+const searchGames = vi.fn();
+vi.mock("@/lib/games-api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/games-api")>()),
+  searchGames: (...args: unknown[]) => searchGames(...args),
+}));
+const graphicApiGet = vi.fn();
+vi.mock("@/lib/graphic-api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/graphic-api")>()),
+  graphicApiGet: (...args: unknown[]) => graphicApiGet(...args),
 }));
 const META = {
   events: ["login"],
@@ -59,10 +75,28 @@ vi.mock("@/features/task-form/country-selector", async (importOriginal) => ({
 
 const { useChainsStore } = await import("@/features/chains/store");
 const { buildDraftPayload } = await import("@/features/chains/draft-pipeline");
-const { applyDraftPatch, draftWarnings, fieldsForAgent, briefForAgent, runAgentTool, AGENT_TOOLS } =
-  await import("@/features/chains/agent-tools");
-const { parseToolArgs, runAgent, toolOutcome, toolResultText, useAgentPanel } =
-  await import("@/features/chains/agent-run");
+const {
+  applyDraftPatch,
+  draftWarnings,
+  fieldsForAgent,
+  briefForAgent,
+  questionOptions,
+  runAgentTool,
+  AGENT_TOOLS,
+} = await import("@/features/chains/agent-tools");
+const {
+  answerQuestion,
+  compactHistory,
+  openHistorySession,
+  openSession,
+  parseToolArgs,
+  rebuildHistory,
+  runAgent,
+  toolOutcome,
+  toolResultText,
+  useAgentPanel,
+} = await import("@/features/chains/agent-run");
+const { parseConditionsSchema } = await import("@/lib/conditions-schema");
 
 function draftBody(extra: TaskLike = {}): TaskLike {
   return {
@@ -122,8 +156,13 @@ beforeEach(async () => {
     createTask,
     logTaskEvent,
     agentStep,
+    agentSummarize,
     finishAgentRun,
     notifyGraphicBackendCreated,
+    graphicApiGet,
+    fetchTask,
+    updateTask,
+    searchGames,
   ]) {
     fn.mockReset();
   }
@@ -143,7 +182,14 @@ beforeEach(async () => {
     dirtyTargets: [],
     selectedIds: [],
   });
-  useAgentPanel.setState({ entries: [], created: [], running: false, stopRequested: false });
+  useAgentPanel.setState({
+    entries: [],
+    created: [],
+    running: false,
+    stopRequested: false,
+    turns: [],
+    sessionId: "chat-1",
+  });
 });
 
 describe("buildDraftPayload", () => {
@@ -243,15 +289,24 @@ describe("инструменты", () => {
       "get_draft",
       "update_draft",
       "create_draft_on_backend",
+      "save_draft_on_backend",
       "get_reference",
+      "find_options",
+      "search_docs",
+      "read_doc",
+      "find_examples",
+      "ask_user",
       "list_packages",
       "open_package",
     ]);
     for (const t of AGENT_TOOLS) expect(t.function.parameters.type).toBe("object");
   });
 
-  it("задачи с бэка и черновики вне выделения недоступны", async () => {
-    await expect(runAgentTool(ctx(), "get_draft", { id: "10" })).rejects.toThrow(/уже на бэке/);
+  it("задачи на бэке не в draft и черновики вне выделения недоступны", async () => {
+    fetchTask.mockResolvedValue({ id: 10, name: "T10", state: "active" });
+    await expect(runAgentTool(ctx(), "get_draft", { id: "10" })).rejects.toThrow(
+      /только черновики \(draft\)/,
+    );
     await expect(runAgentTool(ctx(["local_b"]), "get_draft", { id: "local_a" })).rejects.toThrow(
       /не выделен/,
     );
@@ -322,12 +377,392 @@ describe("инструменты", () => {
   });
 });
 
+describe("длинные списки", () => {
+  const groups = Array.from({ length: 100 }, (_, i) => ({
+    id: String(i + 1),
+    name: `Группа ${i + 1}`,
+  }));
+  groups.push({ id: "706", name: "VIP Хэллоуин депозит" });
+  const schema = parseConditionsSchema(
+    { conditions: [{ name: "groups", label: "Группы", type: "groups", collection: groups }] },
+    "api",
+  );
+  const withSchema = () => ({ ...ctx(), refs: { ...ctx().refs, conditionsSchema: schema } });
+
+  it("get_reference отдаёт начало списка и подсказку искать", async () => {
+    const ref = (await runAgentTool(withSchema(), "get_reference", {
+      kind: "conditions",
+      name: "groups",
+    })) as { options: unknown[]; options_total: number; note: string };
+    expect(ref.options).toHaveLength(60);
+    expect(ref.options_total).toBe(101);
+    expect(ref.note).toMatch(/find_options/);
+  });
+
+  it("find_options находит группу за пределами показанного, по всем словам", async () => {
+    const found = (await runAgentTool(withSchema(), "find_options", {
+      kind: "conditions",
+      name: "groups",
+      query: "хэллоуин vip",
+    })) as { found: unknown[]; total: number };
+    expect(found).toEqual({ found: [{ id: "706", name: "VIP Хэллоуин депозит" }], total: 1 });
+    const bonus = (await runAgentTool(ctx(), "find_options", {
+      kind: "bonus_groups",
+      query: "50 pts",
+    })) as { found: unknown[] };
+    expect(bonus.found).toEqual([{ id: "2:GAMIFICATION BONUS POINTS 50", name: "50 pts" }]);
+    await expect(
+      runAgentTool(ctx(), "find_options", { kind: "conditions", name: "groups", query: "x" }),
+    ).rejects.toThrow(/не загрузился/);
+  });
+});
+
+describe("игры и другие списки в полях действий", () => {
+  const SUGAR = [
+    { id: "pragmaticplay:vs20sugarrushxmas", label: "Sugar Rush Xmas" },
+    { id: "pragmaticplay:vs20sugarrush", label: "Sugar Rush" },
+    { id: "pragmaticplay:vs20sugarrush1000", label: "Sugar Rush 1000" },
+    { id: "bgaming:sugarrushclone", label: "Sugar Rush" },
+  ];
+
+  it("игра по названию и части провайдера: запрос укорачивается, точное название — первым", async () => {
+    // Админка ищет по названию целиком: «Sugar Rush Pragm» ничего не даёт, «Sugar Rush» — даёт.
+    searchGames.mockImplementation(async (_domain: string, q: string) =>
+      q === "Sugar Rush" ? SUGAR : [],
+    );
+    const result = (await runAgentTool(ctx(), "find_options", {
+      kind: "action_field",
+      name: "games",
+      query: "Sugar Rush Pragm",
+    })) as { found: Array<{ id: string; name: string }>; total: number };
+    expect(searchGames.mock.calls.map((call) => call[1])).toEqual([
+      "Sugar Rush Pragm",
+      "Sugar Rush",
+    ]);
+    expect(result.found[0]).toEqual({ id: "pragmaticplay:vs20sugarrush", name: "Sugar Rush" });
+    // игра другого провайдера отсеяна
+    expect(result.found.map((game) => game.id)).not.toContain("bgaming:sugarrushclone");
+    expect(result.total).toBe(3);
+  });
+
+  it("провайдер в id записан иначе — игры по названию с пометкой выбрать по id", async () => {
+    searchGames.mockImplementation(async (_domain: string, q: string) =>
+      q === "Sugar Rush" ? [{ id: "pp:vs20sugarrush", label: "Sugar Rush" }] : [],
+    );
+    const result = (await runAgentTool(ctx(), "find_options", {
+      kind: "action_field",
+      name: "games",
+      query: "Sugar Rush Pragm",
+    })) as { found: unknown[]; note: string };
+    expect(result.found).toEqual([{ id: "pp:vs20sugarrush", name: "Sugar Rush" }]);
+    expect(result.note).toMatch(/Провайдер виден в id/);
+  });
+
+  it("ничего не нашлось ни по одному варианту запроса — пусто с подсказкой", async () => {
+    searchGames.mockResolvedValue([]);
+    const result = (await runAgentTool(ctx(), "find_options", {
+      kind: "action_field",
+      name: "games",
+      query: "Нет такой",
+    })) as { found: unknown[]; note: string };
+    expect(result.found).toEqual([]);
+    expect(result.note).toMatch(/Ничего не найдено/);
+  });
+
+  it("поля действия подсказывают, как искать варианты", async () => {
+    const bet = (await runAgentTool(ctx(), "get_reference", { kind: "actions", name: "bet" })) as {
+      fields: Array<{ key: string; how_to_fill?: string; options?: unknown[] }>;
+    };
+    const games = bet.fields.find((field) => field.key === "games")!;
+    expect(games.how_to_fill).toMatch(/find_options\(\{kind: "action_field", name: "games"/);
+    const betType = bet.fields.find((field) => field.key === "bet_type")!;
+    expect(betType.options).toEqual([
+      { id: "real", label: "На реальные деньги" },
+      { id: "bonus", label: "На бонусные деньги" },
+    ]);
+    await expect(
+      runAgentTool(ctx(), "find_options", { kind: "action_field", name: "odd", query: "x" }),
+    ).rejects.toThrow(/нет списка вариантов/);
+  });
+});
+
+describe("задачи на бэке в статусе draft", () => {
+  const onBackend = (extra: TaskLike = {}) => ({
+    ...draftBody({ name: "Бэк", _plannerTaskId: undefined, _plannerRewardPoints: undefined }),
+    id: 10,
+    state: "draft",
+    priority: 1,
+    conditions: [{ fraud: false }, GT],
+    ...extra,
+  });
+
+  beforeEach(() => {
+    useChainsStore.setState((s) => ({
+      canvas: { ...s.canvas, "10": card("10", { full: onBackend() }) },
+    }));
+    graphicApiGet.mockResolvedValue({
+      items: [{ planner_task: { name_backend: "Из графика", description: "Бриф задачи" } }],
+    });
+  });
+
+  it("list_drafts показывает их отдельно; get_draft читает свежими и с брифом из журнала", async () => {
+    const list = (await runAgentTool(ctx(), "list_drafts", {})) as { backend_drafts: unknown[] };
+    expect(list.backend_drafts).toEqual([{ id: "10", name: "T10" }]);
+
+    fetchTask.mockResolvedValue(onBackend());
+    const draft = (await runAgentTool(ctx(), "get_draft", { id: "10" })) as {
+      on_backend: boolean;
+      brief: { general?: string };
+      validation: { errors: string[] };
+    };
+    expect(fetchTask).toHaveBeenCalledWith("admin.example.com", "10");
+    expect(graphicApiGet).toHaveBeenCalledWith("/api/promohub-planner/task-events", {
+      ph_backend_id: "10",
+      limit: 50,
+    });
+    expect(draft.on_backend).toBe(true);
+    expect(JSON.stringify(draft.brief)).toMatch(/Бриф задачи/);
+    expect(draft.validation.errors).toEqual([]);
+  });
+
+  it("правки копятся в копии; сохранение — поверх свежей версии, только изменённые поля", async () => {
+    const run = { ...ctx(), backendDrafts: new Map(), createdBriefs: new Map() };
+    fetchTask.mockResolvedValueOnce(onBackend());
+    const updated = (await runAgentTool(run, "update_draft", {
+      id: "10",
+      fields: { name: "Новое имя", conditions: [{ no_bonus: false }] },
+    })) as { changed: string[]; note: string };
+    expect(updated.changed).toEqual(["name", "conditions"]);
+    expect(updated.note).toMatch(/save_draft_on_backend/);
+    expect(updateTask).not.toHaveBeenCalled();
+
+    // Пока агент думал, человек поменял приоритет — его правка не теряется.
+    fetchTask.mockResolvedValueOnce(onBackend({ priority: 4 }));
+    updateTask.mockResolvedValue({ task: onBackend({ name: "Новое имя", priority: 4 }) });
+    const saved = await runAgentTool(run, "save_draft_on_backend", {
+      id: "10",
+      notes: "имя по брифу",
+    });
+    expect(saved).toEqual({
+      ok: true,
+      id: "10",
+      saved_fields: ["name", "conditions"],
+      state: "draft",
+    });
+    const [, id, payload] = updateTask.mock.calls[0]!;
+    expect(id).toBe("10");
+    expect(payload.gamification_task).toMatchObject({
+      name: "Новое имя",
+      priority: 4,
+      state: "draft",
+    });
+    // связи — из свежей версии, свои условия — от агента
+    expect(payload.gamification_task.conditions).toEqual([{ no_bonus: false }, GT]);
+    expect(logTaskEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "updated",
+        source: "agent",
+        ph_backend_id: "10",
+        agent_run_id: "run-1",
+        notes: "имя по брифу",
+      }),
+    );
+    expect(await runAgentTool(run, "save_draft_on_backend", { id: "10", notes: "" })).toMatchObject(
+      {
+        note: expect.stringMatching(/сохранять нечего/),
+      },
+    );
+  });
+
+  it("задачу успели активировать — правка не уходит", async () => {
+    const run = { ...ctx(), backendDrafts: new Map() };
+    fetchTask.mockResolvedValueOnce(onBackend());
+    await runAgentTool(run, "update_draft", { id: "10", fields: { name: "X" } });
+    fetchTask.mockResolvedValueOnce(onBackend({ state: "active" }));
+    await expect(
+      runAgentTool(run, "save_draft_on_backend", { id: "10", notes: "" }),
+    ).rejects.toThrow(/статусе «active»/);
+    expect(updateTask).not.toHaveBeenCalled();
+  });
+});
+
+describe("справочник смыслов", () => {
+  it("search_docs: найденное — с подсказкой читать описание, пусто — каталог", async () => {
+    graphicApiGet.mockResolvedValueOnce({
+      found: [{ code: "deposits_sum", title: "Сумма депозитов", described: true }],
+    });
+    const found = (await runAgentTool(ctx(), "search_docs", {
+      kind: "condition",
+      query: "сумма депозитов",
+    })) as { found: unknown[]; note: string };
+    expect(graphicApiGet).toHaveBeenCalledWith("/api/promohub-planner/agent-docs/search", {
+      kind: "condition",
+      q: "сумма депозитов",
+    });
+    expect(found.note).toMatch(/read_doc/);
+
+    graphicApiGet.mockResolvedValueOnce({
+      found: [],
+      catalog: [{ code: "groups", title: "Группы" }],
+    });
+    const empty = (await runAgentTool(ctx(), "search_docs", { kind: "action", query: "луна" })) as {
+      catalog: unknown[];
+    };
+    expect(empty.catalog).toEqual([{ code: "groups", title: "Группы" }]);
+    await expect(runAgentTool(ctx(), "search_docs", { kind: "x", query: "a" })).rejects.toThrow(
+      /condition или action/,
+    );
+  });
+
+  it("read_doc: описание из графика и поля действия из схемы одним ответом", async () => {
+    graphicApiGet.mockResolvedValueOnce({
+      code: "deposit",
+      title: "Депозит",
+      description: "Игрок пополняет счёт",
+      keywords: "",
+    });
+    const doc = (await runAgentTool(ctx(), "read_doc", { kind: "action", code: "deposit" })) as {
+      description: string;
+      format: { type: string; fields: unknown[] };
+    };
+    expect(graphicApiGet).toHaveBeenCalledWith("/api/promohub-planner/agent-docs/action/deposit");
+    expect(doc.description).toBe("Игрок пополняет счёт");
+    expect(doc.format.type).toBe("deposit");
+    expect(doc.format.fields.length).toBeGreaterThan(0);
+  });
+
+  it("read_doc без строки в справочнике — подсказка и формат; другие сбои — ошибка", async () => {
+    graphicApiGet.mockRejectedValueOnce(new Error("HTTP 404: В справочнике нет bet"));
+    const doc = (await runAgentTool(ctx(), "read_doc", { kind: "action", code: "bet" })) as {
+      note: string;
+      format: { type: string };
+    };
+    expect(doc.note).toMatch(/Описания в справочнике нет/);
+    expect(doc.format.type).toBe("bet");
+    graphicApiGet.mockRejectedValueOnce(new Error("HTTP 500"));
+    await expect(runAgentTool(ctx(), "read_doc", { kind: "action", code: "bet" })).rejects.toThrow(
+      /500/,
+    );
+  });
+});
+
+describe("примеры от людей", () => {
+  it("find_examples ищет по своей админке и отдаёт действия плоскими полями", async () => {
+    graphicApiGet.mockResolvedValue({
+      examples: [
+        {
+          brief: { description: "Депозит от 20 €" },
+          task: {
+            category: "passive",
+            serialized_main_actions: [
+              {
+                action: "deposit",
+                requirements: { payments_count: "1" },
+                conditions: { min_points: "2000" },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const result = (await runAgentTool(ctx(), "find_examples", { action: "deposit" })) as {
+      examples: Array<{
+        task: { serialized_main_actions: Array<{ action: string; fields: object }> };
+      }>;
+      note: string;
+    };
+    expect(graphicApiGet).toHaveBeenCalledWith("/api/promohub-planner/agent/examples", {
+      action: "deposit",
+      query: "",
+      domain: "admin.example.com",
+    });
+    const [action] = result.examples[0]!.task.serialized_main_actions;
+    expect(action).toMatchObject({ action: "deposit", label: "Депозит" });
+    expect(action!.fields).toBeTypeOf("object");
+    expect(result.note).toMatch(/из своей админки/);
+  });
+
+  it("без примеров — подсказка; неизвестное действие и пустой запрос — отказ", async () => {
+    graphicApiGet.mockResolvedValue({ examples: [] });
+    expect(await runAgentTool(ctx(), "find_examples", { query: "хэллоуин" })).toMatchObject({
+      examples: [],
+      note: expect.stringMatching(/ещё не создавали/),
+    });
+    await expect(runAgentTool(ctx(), "find_examples", { action: "nope" })).rejects.toThrow(
+      /Нет действия/,
+    );
+    await expect(runAgentTool(ctx(), "find_examples", {})).rejects.toThrow(/action или query/);
+  });
+});
+
 describe("цикл агента", () => {
-  function step(message: AgentStepReply["message"]): AgentStepReply {
-    return { message, model: "m", finish_reason: null };
+  function step(message: AgentStepReply["message"], promptTokens = 1000): AgentStepReply {
+    return {
+      message,
+      model: "m",
+      finish_reason: null,
+      usage: { prompt_tokens: promptTokens, completion_tokens: 100 },
+      context_length: 100_000,
+    };
   }
 
+  const listCall = (id: string) => ({
+    role: "assistant" as const,
+    content: null,
+    tool_calls: [
+      { id, type: "function" as const, function: { name: "list_drafts", arguments: "{}" } },
+    ],
+  });
+
+  it("показывает заполнение контекста; при 70% сжимает историю в сводку и продолжает", async () => {
+    agentStep
+      .mockResolvedValueOnce(step(listCall("c1"), 50_000))
+      .mockResolvedValueOnce(step(listCall("c2"), 75_000))
+      .mockResolvedValueOnce(step({ role: "assistant", content: "- Готово" }, 20_000));
+    agentSummarize.mockResolvedValue("Сделано: проверены черновики. Осталось: создать.");
+
+    await runAgent({ goal: "Создай черновики", ensureAuthenticated: async () => true });
+
+    // 50% после первого шага — без сжатия, 75% после второго — сжатие перед третьим
+    expect(agentSummarize).toHaveBeenCalledTimes(1);
+    const third = agentStep.mock.calls[2]![0] as { messages: AgentMessage[] };
+    expect(third.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool"]);
+    expect(third.messages[0]!.content).toMatch(/Задача от пользователя: Создай черновики/);
+    expect(third.messages[0]!.content).toMatch(/СВОДКА ПРЕДЫДУЩЕЙ РАБОТЫ[\s\S]*Осталось: создать/);
+    // последний шаг модели — целиком, с ответом инструмента
+    expect(third.messages[1]).toMatchObject({ tool_calls: [{ id: "c2" }] });
+
+    const { context, entries } = useAgentPanel.getState();
+    expect(context).toEqual({ used: 20_100, limit: 100_000, compactions: 1 });
+    expect(entries.map((e) => e.text)).toEqual(
+      expect.arrayContaining([
+        "Контекст заполнен на 75% — сжимаю историю в сводку",
+        expect.stringMatching(/^История сжата: \d+ → 3 сообщений/),
+      ]),
+    );
+    expect(finishAgentRun.mock.calls[0]![1]).toBe("done");
+  });
+
+  it("сводка не получилась — продолжает с полной историей и больше не пытается", async () => {
+    agentStep
+      .mockResolvedValueOnce(step(listCall("c1"), 80_000))
+      .mockResolvedValueOnce(step(listCall("c2"), 85_000))
+      .mockResolvedValueOnce(step({ role: "assistant", content: "- Готово" }, 90_000));
+    agentSummarize.mockRejectedValue(new Error("HTTP 502"));
+    await runAgent({ goal: "Создай", ensureAuthenticated: async () => true });
+    expect(agentSummarize).toHaveBeenCalledTimes(1);
+    const third = agentStep.mock.calls[2]![0] as { messages: AgentMessage[] };
+    expect(third.messages).toHaveLength(5);
+    expect(useAgentPanel.getState().entries.some((e) => /Не удалось сжать/.test(e.text))).toBe(
+      true,
+    );
+    expect(finishAgentRun.mock.calls[0]![1]).toBe("done");
+  });
+
   it("вызывает инструменты, отдаёт результаты модели и заканчивает текстом", async () => {
+    await fakeBrowser.storage.local.set({
+      ph_graphic_project_by_domain: { "admin.example.com": "LEX" },
+    });
     agentStep
       .mockResolvedValueOnce(
         step({
@@ -343,9 +778,14 @@ describe("цикл агента", () => {
 
     await runAgent({ goal: "Создай черновики", ensureAuthenticated: async () => true });
 
-    const second = agentStep.mock.calls[1]![0] as { messages: AgentMessage[]; run_id: string };
+    const second = agentStep.mock.calls[1]![0] as {
+      messages: AgentMessage[];
+      run_id: string;
+      project_code: string | null;
+    };
+    expect(second.project_code).toBe("LEX");
     expect(second.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool", "tool"]);
-    expect(second.messages[0]!.content).toMatch(/Область работы: все локальные черновики/);
+    expect(second.messages[0]!.content).toMatch(/Область работы: все черновики на канве/);
     const toolMessages = second.messages.filter((m) => m.role === "tool");
     expect(JSON.parse(toolMessages[0]!.content).drafts).toHaveLength(2);
     expect(JSON.parse(toolMessages[1]!.content)).toEqual({ error: "Нет инструмента nope" });
@@ -371,7 +811,7 @@ describe("цикл агента", () => {
     await runAgent({ goal: "Создай", ensureAuthenticated: async () => true });
     expect(agentStep).toHaveBeenCalledTimes(1);
     const first = agentStep.mock.calls[0]![0] as { messages: AgentMessage[] };
-    expect(first.messages[0]!.content).toMatch(/только выделенные черновики: local_b/);
+    expect(first.messages[0]!.content).toMatch(/только выделенные задачи: local_b/);
     expect(finishAgentRun.mock.calls[0]![1]).toBe("stopped");
   });
 
@@ -390,7 +830,295 @@ describe("цикл агента", () => {
   });
 });
 
+describe("чат: память между заданиями и перезагрузка страницы", () => {
+  const answerStep = (content: string): AgentStepReply => ({
+    message: { role: "assistant", content },
+    model: "m",
+    finish_reason: null,
+    usage: { prompt_tokens: 100, completion_tokens: 10 },
+    context_length: 100_000,
+  });
+
+  it("второе задание видит итог первого; оба запуска — одна сессия", async () => {
+    agentStep
+      .mockResolvedValueOnce(answerStep("- Создана #537 «Золотая лихорадка»"))
+      .mockResolvedValueOnce(answerStep("- Готово"));
+    await runAgent({ goal: "Создай черновики", ensureAuthenticated: async () => true });
+    await runAgent({ goal: "А теперь убери игру", ensureAuthenticated: async () => true });
+
+    const first = agentStep.mock.calls[0]![0] as { messages: AgentMessage[]; session_id: string };
+    const second = agentStep.mock.calls[1]![0] as { messages: AgentMessage[]; session_id: string };
+    expect(first.messages[0]!.content).not.toMatch(/ПРЕДЫДУЩИЕ ЗАДАНИЯ/);
+    expect(second.messages[0]!.content).toMatch(
+      /ПРЕДЫДУЩИЕ ЗАДАНИЯ В ЭТОМ ЧАТЕ[\s\S]*1\. Задание: Создай черновики[\s\S]*Создана #537/,
+    );
+    expect(second.messages[0]!.content).toMatch(/Задача от пользователя: А теперь убери игру/);
+    expect(first.session_id).toBe("chat-1");
+    expect(second.session_id).toBe("chat-1");
+    expect(useAgentPanel.getState().turns).toHaveLength(2);
+  });
+
+  it("новый чат — без памяти и с новой сессией", async () => {
+    agentStep.mockResolvedValue(answerStep("- Готово"));
+    await runAgent({ goal: "Раз", ensureAuthenticated: async () => true });
+    useAgentPanel.getState().newChat();
+    expect(useAgentPanel.getState()).toMatchObject({ entries: [], turns: [] });
+    expect(useAgentPanel.getState().sessionId).not.toBe("chat-1");
+    await runAgent({ goal: "Два", ensureAuthenticated: async () => true });
+    const second = agentStep.mock.calls[1]![0] as { messages: AgentMessage[] };
+    expect(second.messages[0]!.content).not.toMatch(/ПРЕДЫДУЩИЕ ЗАДАНИЯ/);
+  });
+
+  it("чат из истории: лента и память из итогов, продолжение — в той же сессии", async () => {
+    getAgentSession.mockResolvedValue({
+      session_id: "chat-old",
+      domain: "admin.example.com",
+      turns: [
+        {
+          run_id: "r1",
+          goal: "Создай черновики",
+          answer: "- Создана #537",
+          error: null,
+          status: "done",
+          steps: 12,
+          at: "2026-11-03 10:00:00",
+          created: [{ id: "537", name: "Лихорадка" }],
+          saved: [],
+        },
+      ],
+    });
+    await openHistorySession("chat-old");
+    const state = useAgentPanel.getState();
+    expect(state.sessionId).toBe("chat-old");
+    expect(state.entries.map((e) => e.kind)).toEqual(["goal", "note", "answer"]);
+    expect(state.turns[0]).toMatchObject({ goal: "Создай черновики", created: [{ id: "537" }] });
+
+    agentStep.mockResolvedValue(answerStep("- Готово"));
+    await runAgent({ goal: "Убери игру", ensureAuthenticated: async () => true });
+    const step = agentStep.mock.calls[0]![0] as { messages: AgentMessage[]; session_id: string };
+    expect(step.session_id).toBe("chat-old");
+    expect(step.messages[0]!.content).toMatch(/Создано: #537 «Лихорадка»/);
+  });
+
+  it("после перезагрузки лента и память возвращаются; оборванный шаг — прерван", async () => {
+    await fakeBrowser.storage.local.set({
+      "ph_agent_session_admin.example.com": {
+        version: 1,
+        sessionId: "chat-old",
+        updatedAt: "2026-11-03T10:00:00Z",
+        entries: [
+          { id: 900, kind: "goal", text: "Создай" },
+          { id: 901, kind: "tool", text: "Изучаю", status: "running" },
+          { id: 902, kind: "question", text: "Как?", options: [], status: "waiting" },
+        ],
+        turns: [{ goal: "Создай", answer: null, status: "failed", created: [], saved: [], at: "" }],
+      },
+    });
+    await openSession("admin.example.com");
+    const state = useAgentPanel.getState();
+    expect(state.sessionId).toBe("chat-old");
+    expect(state.turns).toHaveLength(1);
+    expect(state.entries[1]).toMatchObject({
+      status: "error",
+      detail: "Прервано: страница перезагружена",
+    });
+    expect(state.entries[2]).toMatchObject({
+      status: "cancelled",
+      answer: "Без ответа: страница перезагружена",
+    });
+    // новые строки ленты не перекрывают id восстановленных
+    agentStep.mockResolvedValue(answerStep("- Готово"));
+    await runAgent({ goal: "Дальше", ensureAuthenticated: async () => true });
+    const ids = useAgentPanel.getState().entries.map((e) => e.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+});
+
+describe("вопрос пользователю", () => {
+  const ask = (args: Record<string, unknown>): AgentStepReply => ({
+    message: {
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        {
+          id: "q1",
+          type: "function",
+          function: { name: "ask_user", arguments: JSON.stringify(args) },
+        },
+      ],
+    },
+    model: "m",
+    finish_reason: null,
+    usage: { prompt_tokens: 100, completion_tokens: 10 },
+    context_length: 100_000,
+  });
+  const done: AgentStepReply = {
+    message: { role: "assistant", content: "- Готово" },
+    model: "m",
+    finish_reason: null,
+    usage: { prompt_tokens: 100, completion_tokens: 10 },
+    context_length: 100_000,
+  };
+  const QUESTION = {
+    question: "В поле брифа мин. ставка 50 €, в тексте — сумма от 150 €. Как настроить?",
+    options: [
+      { id: "field", label: "Оставить как в поле: каждая ставка от 50 €" },
+      { id: "text", label: "Как в тексте: сумма ставок от 150 €" },
+    ],
+    task_id: "local_a",
+  };
+
+  /** Ждём, пока цикл дойдёт до вопроса и покажет его в ленте. */
+  async function untilQuestion() {
+    for (let i = 0; i < 50 && useAgentPanel.getState().waitingQuestion == null; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expect(useAgentPanel.getState().waitingQuestion).not.toBeNull();
+  }
+
+  it("варианты: подписи обязательны, id по порядку, не больше четырёх", () => {
+    expect(
+      questionOptions([
+        { id: "a", label: "Да" },
+        { label: "Нет" },
+        { id: "a", label: "Дубль" },
+        "",
+      ]),
+    ).toEqual([
+      { id: "a", label: "Да" },
+      { id: "option_2", label: "Нет" },
+    ]);
+    expect(questionOptions(Array.from({ length: 6 }, (_, i) => `в${i}`))).toHaveLength(4);
+  });
+
+  it("запуск ждёт ответа; выбранный вариант уходит агенту, карточка показывает ответ", async () => {
+    agentStep.mockResolvedValueOnce(ask(QUESTION)).mockResolvedValueOnce(done);
+    const run = runAgent({ goal: "Создай", ensureAuthenticated: async () => true });
+    await untilQuestion();
+    expect(useAgentPanel.getState().running).toBe(true);
+    expect(agentStep).toHaveBeenCalledTimes(1);
+
+    answerQuestion("Оставить как в поле: каждая ставка от 50 €", "field");
+    await run;
+
+    const second = agentStep.mock.calls[1]![0] as { messages: AgentMessage[] };
+    const reply = JSON.parse(second.messages.at(-1)!.content!);
+    expect(reply).toMatchObject({ chosen_option: "field", answer: expect.stringMatching(/50 €/) });
+    const card = useAgentPanel.getState().entries.find((e) => e.kind === "question");
+    expect(card).toMatchObject({ status: "answered", taskId: "local_a" });
+    expect(useAgentPanel.getState().waitingQuestion).toBeNull();
+  });
+
+  it("ответ своими словами — без выбранного варианта", async () => {
+    agentStep.mockResolvedValueOnce(ask(QUESTION)).mockResolvedValueOnce(done);
+    const run = runAgent({ goal: "Создай", ensureAuthenticated: async () => true });
+    await untilQuestion();
+    answerQuestion("Поставь и то и другое");
+    await run;
+    const second = agentStep.mock.calls[1]![0] as { messages: AgentMessage[] };
+    expect(JSON.parse(second.messages.at(-1)!.content!)).toMatchObject({
+      answer: "Поставь и то и другое",
+      chosen_option: null,
+    });
+  });
+
+  it("«Стоп» во время вопроса отменяет его и останавливает запуск", async () => {
+    agentStep.mockResolvedValueOnce(ask(QUESTION));
+    const run = runAgent({ goal: "Создай", ensureAuthenticated: async () => true });
+    await untilQuestion();
+    useAgentPanel.getState().requestStop();
+    await run;
+    expect(agentStep).toHaveBeenCalledTimes(1);
+    expect(useAgentPanel.getState().entries.find((e) => e.kind === "question")).toMatchObject({
+      status: "cancelled",
+    });
+    expect(finishAgentRun.mock.calls[0]![1]).toBe("stopped");
+  });
+
+  it("меньше двух вариантов — агенту отказ, вопрос не показывается", async () => {
+    await expect(
+      runAgentTool({ ...ctx(), askUser: vi.fn() }, "ask_user", {
+        question: "Как?",
+        options: ["Да"],
+      }),
+    ).rejects.toThrow(/2–4 варианта/);
+  });
+});
+
 describe("помощники цикла", () => {
+  it("пересборка истории: цель и сводка одним сообщением, затем последний шаг", () => {
+    const history: AgentMessage[] = [
+      { role: "user", content: "цель" },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: "уточнение" },
+      { role: "assistant", content: null, tool_calls: [] },
+      { role: "tool", tool_call_id: "x", content: "ответ" },
+    ];
+    const rebuilt = rebuildHistory("цель", "сводка", history);
+    expect(rebuilt).toHaveLength(3);
+    expect(rebuilt[0]!.content).toMatch(/^цель\n\nСВОДКА ПРЕДЫДУЩЕЙ РАБОТЫ[\s\S]*сводка$/);
+    expect(rebuilt.slice(1)).toEqual(history.slice(3));
+  });
+
+  it("сжатие истории: справочники — со временем, состояние задачи — только устаревшее", () => {
+    const call = (id: string, name: string, args = "{}") => ({
+      role: "assistant" as const,
+      content: null,
+      tool_calls: [{ id, type: "function" as const, function: { name, arguments: args } }],
+    });
+    const result = (id: string, content: string): AgentMessage => ({
+      role: "tool",
+      tool_call_id: id,
+      content,
+    });
+    const big = "x".repeat(5000);
+    // Как в ленте: прочитал задачу, справочник, поправил, сохранил — и пишет итог.
+    const history: AgentMessage[] = [
+      { role: "user", content: "убери игру" },
+      call("r1", "get_draft", '{"id":"537"}'),
+      result("r1", big),
+      call("ref", "get_reference", '{"kind":"actions","name":"bet"}'),
+      result("ref", big),
+      call("u1", "update_draft", '{"id":"537"}'),
+      result("u1", "{}"),
+      call("s1", "save_draft_on_backend", '{"id":"537"}'),
+      result("s1", "{}"),
+    ];
+    const compacted = compactHistory(history);
+    // состояние задачи, на котором построена правка, остаётся — других get_draft по 537 нет
+    expect(compacted[2]).toEqual(history[2]);
+    // справочник старше двух последних шагов — пометкой, без двусмысленности
+    expect(JSON.parse(compacted[4]!.content!).omitted).toMatch(
+      /get_reference \(5000 симв\.\) ты уже получил и учёл/,
+    );
+
+    // повторное чтение той же задачи делает прежнее устаревшим; чтение другой — нет
+    const reread: AgentMessage[] = [
+      ...history,
+      call("r2", "get_draft", '{"id":"537"}'),
+      result("r2", big),
+      call("r3", "get_draft", '{"id":"538"}'),
+      result("r3", big),
+    ];
+    const again = compactHistory(reread);
+    expect(JSON.parse(again[2]!.content!).omitted).toMatch(/ниже есть более свежий ответ/);
+    expect(again[10]).toEqual(reread[10]);
+    expect(again[12]).toEqual(reread[12]);
+    // пометка не меняется от шага к шагу — начало истории стабильно
+    expect(compactHistory([...reread, { role: "user", content: "ещё" }])[2]).toEqual(again[2]);
+  });
+
+  it("update_draft возвращает итоговые значения изменённых полей", async () => {
+    const result = (await runAgentTool(ctx(), "update_draft", {
+      id: "local_a",
+      fields: { name: "Новое", serialized_main_actions: [{ action: "bet", fields: {} }] },
+    })) as { after: Record<string, unknown> };
+    expect(result.after.name).toBe("Новое");
+    expect(result.after.serialized_main_actions).toEqual([
+      expect.objectContaining({ action: "bet", label: "Ставки казино" }),
+    ]);
+  });
+
   it("аргументы, обрезка и итог вызова", () => {
     expect(parseToolArgs('{"id":"local_a"}')).toEqual({ id: "local_a" });
     expect(parseToolArgs("[1]")).toBeNull();

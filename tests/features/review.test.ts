@@ -14,8 +14,12 @@ vi.mock("@/lib/graphic-api", () => ({
 
 const {
   agentTaskOf,
+  briefMatch,
   briefOf,
+  briefTaskOf,
   buildReviewRows,
+  isEmptyRow,
+  reviewStats,
   isTargetingRow,
   lessonDraft,
   reviewDiff,
@@ -260,5 +264,67 @@ describe("API ревью", () => {
       items: [],
       counts: { pending: 0, reviewed: 0 },
     });
+  });
+});
+
+describe("сравнение с брифом из графика", () => {
+  // Задание графика, как его снимает журнал: поля переносятся в задачу напрямую.
+  const PLANNER = {
+    id: 77,
+    name_backend: "Депозит",
+    frontend_identifier: "deposit_20",
+    name_frontend: { ru: "Пополни счёт" },
+    task_type: "interactive",
+    reward_points: 10,
+    tag: "Хэллоуин",
+    main_actions: [{ action: "deposit", conditions: [], attributes: [] }],
+  };
+
+  it("бриф — задание графика через маппинг черновика; без снимка брифа нет", () => {
+    const brief = briefTaskOf(item({ planner_task: PLANNER }))!;
+    expect(brief.frontend_identifier).toBe("deposit_20");
+    expect(briefTaskOf(item())).toBeNull();
+  });
+
+  it("по каждому полю: бриф, агент и совпадение — в том числе в «Основном»", () => {
+    const brief = briefTaskOf(item({ planner_task: PLANNER }));
+    const rows = buildReviewRows(AGENT_TASK, null, {}, brief);
+    const byKey = new Map(rows.map((r) => [r.key, r]));
+    expect(byKey.get("frontend_identifier")).toMatchObject({
+      section: "basic",
+      brief: "deposit_20",
+      agent: "deposit_20",
+      match: "match",
+    });
+    // перевод агента не как в брифе — видно сразу
+    expect(byKey.get("locale:ru")).toMatchObject({
+      brief: "Пополни счёт",
+      agent: "Сделай депозит",
+      match: "differs",
+    });
+    // награда в брифе — «10 pts», у агента — группа с 10 в названии
+    expect(byKey.get("main_bonus_group_id")).toMatchObject({ brief: "10 pts", match: "match" });
+    expect(byKey.get("tag")).toMatchObject({ brief: "Хэллоуин", agent: "—", match: "differs" });
+    const stats = reviewStats(rows);
+    expect(stats.match).toBeGreaterThan(0);
+    expect(stats.differs).toBeGreaterThanOrEqual(2);
+  });
+
+  it("без брифа колонки нет; пустая строка — пустая везде", () => {
+    const rows = buildReviewRows(AGENT_TASK, null);
+    expect(rows.every((r) => r.brief === null && r.match === null)).toBe(true);
+    expect(isEmptyRow({ ...rows[0]!, agent: "—", brief: "не задано", current: null })).toBe(true);
+    expect(isEmptyRow({ ...rows[0]!, agent: "Депозит" })).toBe(false);
+  });
+
+  it("совпадение: регистр и пробелы не важны; награда — по числу pts", () => {
+    expect(briefMatch("name", "  Депозит ", "депозит")).toBe("match");
+    expect(briefMatch("name", "—", "Депозит")).toBe("absent");
+    expect(briefMatch("main_bonus_group_id", "50 pts", "GAMIFICATION BONUS POINTS 50")).toBe(
+      "match",
+    );
+    expect(briefMatch("main_bonus_group_id", "50 pts", "GAMIFICATION BONUS POINTS 500")).toBe(
+      "differs",
+    );
   });
 });

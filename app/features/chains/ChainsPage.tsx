@@ -416,7 +416,7 @@ function ChainsPageInner() {
       {/* Канва всегда смонтирована: переключение вкладок не теряет viewport и выделение. */}
       <div
         className={cn(
-          "grid min-h-0 flex-1 gap-3",
+          "grid min-h-0 flex-1 animate-view-in gap-3",
           view !== "canvas" && "hidden",
           selectedEdge || agentShown
             ? "grid-cols-[22rem_minmax(0,1fr)_auto]"
@@ -445,7 +445,7 @@ function ChainsPageInner() {
         ) : null}
       </div>
       {view === "stats" ? (
-        <main className="min-h-0 flex-1 overflow-y-auto rounded-lg bg-background p-4 ring-1 ring-border">
+        <main className="min-h-0 flex-1 animate-view-in overflow-y-auto rounded-lg bg-background p-4 ring-1 ring-border">
           <StatsPanel
             report={report}
             activeTask={selectedTask ? { id: selectedTask.id, name: selectedTask.name } : null}
@@ -455,7 +455,7 @@ function ChainsPageInner() {
         </main>
       ) : null}
       {view === "packages" ? (
-        <main className="relative min-h-0 flex-1 overflow-y-auto rounded-lg bg-background p-4 ring-1 ring-border">
+        <main className="relative min-h-0 flex-1 animate-view-in overflow-y-auto rounded-lg bg-background p-4 ring-1 ring-border">
           <AddProgressOverlay />
           <PackagesPanel
             onOpened={() => {
@@ -467,7 +467,7 @@ function ChainsPageInner() {
       ) : null}
 
       {view === "review" ? (
-        <main className="min-h-0 flex-1 overflow-hidden rounded-lg bg-background p-4 ring-1 ring-border">
+        <main className="min-h-0 flex-1 animate-view-in overflow-hidden rounded-lg bg-background p-4 ring-1 ring-border">
           <ReviewPage onOpenOnCanvas={(id) => void openOnCanvas(id)} />
         </main>
       ) : null}

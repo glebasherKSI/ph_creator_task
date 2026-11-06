@@ -1,7 +1,7 @@
 /**
- * Вкладка «Ревью»: задачи, которые создал агент. Слева очередь, справа задача по секциям формы —
- * бриф из графика рядом с полями; что человек поправил после агента, видно сразу. Правка — тут же
- * формой задачи, вердикт с причинами и уроком для агента — внизу. J/K — по очереди.
+ * Вкладка «Ревью»: задачи, которые создал агент. Слева очередь, справа задача по секциям формы:
+ * по каждому полю — бриф из графика, что сделал агент и что поправил человек, с пометкой, совпадает
+ * ли агент с брифом. Правка — тут же формой задачи, вердикт с причинами и уроком — внизу. J/K — по очереди.
  */
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -9,9 +9,12 @@ import {
   ArrowRight,
   Bot,
   Check,
+  ChevronDown,
+  CircleSlash,
   GraduationCap,
   LayoutGrid,
   Loader2,
+  Diff,
   Pencil,
   RefreshCw,
   X,
@@ -46,21 +49,29 @@ import {
   saveAgentReview,
 } from "./review-api";
 import {
+  type BriefMatch,
+  type ReviewRow,
   type ReviewSection,
+  type ReviewStats,
   REVIEW_REASONS,
   VERDICT_LABELS,
   agentTaskOf,
   briefOf,
+  briefTaskOf,
   buildReviewRows,
+  isEmptyRow,
   isTargetingRow,
   lessonDraft,
   reviewDiff,
   reviewSections,
+  reviewStats,
   verdictStatus,
 } from "./review";
 
-const EMPTY_VALUES = new Set(["—", "нет"]);
 const NO_ITEMS: AgentReviewItem[] = [];
+
+/** Какие строки показывать: все или только то, на что стоит посмотреть. */
+export type RowFilter = "all" | "attention";
 
 export function reviewQueryKey(domain: string, filter?: ReviewFilter) {
   return filter ? ["agent-reviews", domain, filter] : ["agent-reviews", domain];
@@ -151,64 +162,214 @@ function Queue({
 // Задача по секциям
 // ---------------------------------------------------------------------------
 
-function SectionCard({ section, hideEmpty }: { section: ReviewSection; hideEmpty: boolean }) {
-  const rows = hideEmpty
-    ? section.rows.filter(
-        (r) =>
-          isTargetingRow(r) ||
-          r.changed ||
-          !EMPTY_VALUES.has(r.current ?? r.agent) ||
-          !EMPTY_VALUES.has(r.agent),
-      )
-    : section.rows;
-  const changed = section.rows.filter((r) => r.changed).length;
-  if (!rows.length && !section.brief) return null;
+const MATCH_VIEW: Record<BriefMatch, { label: string; icon: typeof Check; className: string }> = {
+  match: { label: "Как в брифе", icon: Check, className: "text-success" },
+  differs: { label: "Не как в брифе", icon: Diff, className: "text-primary" },
+  absent: { label: "В брифе нет", icon: CircleSlash, className: "text-muted-foreground/60" },
+};
+
+function MatchMark({ match }: { match: BriefMatch | null }) {
+  if (!match) return <span className="size-3.5" />;
+  const view = MATCH_VIEW[match];
+  const Icon = view.icon;
+  return (
+    <span title={view.label} aria-label={view.label} className="flex">
+      <Icon className={cn("mt-0.5 size-3.5 shrink-0", view.className)} aria-hidden />
+    </span>
+  );
+}
+
+/** Значение агента: если человек поправил — зачёркнуто, под ним — как сейчас в админке. */
+function AgentValue({ row }: { row: ReviewRow }) {
+  if (!row.changed) return <span>{row.current ?? row.agent}</span>;
+  return (
+    <span className="flex flex-col gap-0.5">
+      <span className="text-muted-foreground line-through" title="Так сделал агент">
+        {row.agent}
+      </span>
+      <span
+        className="self-start rounded-chip bg-success/15 px-1.5 text-foreground"
+        title="Сейчас в админке"
+      >
+        {row.current}
+      </span>
+    </span>
+  );
+}
+
+function rowVisible(row: ReviewRow, filter: RowFilter, hideEmpty: boolean): boolean {
+  if (filter === "attention" && !row.changed && row.match !== "differs") return false;
+  if (hideEmpty && !isTargetingRow(row) && !row.changed && isEmptyRow(row)) return false;
+  return true;
+}
+
+export function SectionCard({
+  section,
+  filter,
+  hideEmpty,
+  withBrief,
+}: {
+  section: ReviewSection;
+  filter: RowFilter;
+  hideEmpty: boolean;
+  /** У задачи есть бриф из графика — показывать колонку брифа. */
+  withBrief: boolean;
+}) {
+  const [collapsed, setCollapsed] = useState(false);
+  const rows = section.rows.filter((r) => rowVisible(r, filter, hideEmpty));
+  const stats = reviewStats(section.rows);
+  if (!rows.length && !(section.brief && filter === "all")) return null;
+  const grid = withBrief
+    ? "grid-cols-[1.75rem_minmax(8rem,11rem)_minmax(0,1fr)_minmax(0,1fr)]"
+    : "grid-cols-[minmax(8rem,11rem)_minmax(0,1fr)]";
   return (
     <section className="overflow-hidden rounded-lg bg-surface ring-1 ring-border">
-      <header className="flex items-center gap-2 border-b border-border px-4 py-2">
+      <button
+        type="button"
+        onClick={() => setCollapsed((v) => !v)}
+        aria-expanded={!collapsed}
+        className="flex w-full cursor-pointer items-center gap-2 px-4 py-2.5 text-left transition-colors hover:bg-surface-2/40"
+      >
         <h3 className="text-subhead font-semibold">{section.title}</h3>
-        {changed ? <Badge variant="accent">исправлено: {changed}</Badge> : null}
-      </header>
-      <div className="grid md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
-        <div className="border-b border-border bg-surface-2/40 px-4 py-3 md:border-r md:border-b-0">
-          <span className="mb-1 block text-caption font-semibold text-muted-foreground">
-            Бриф из графика
+        {stats.differs ? (
+          <span className="text-caption text-primary tabular-nums">
+            не как в брифе: {stats.differs}
           </span>
-          {section.brief ? (
-            <p className="text-caption whitespace-pre-wrap">{section.brief}</p>
-          ) : (
-            <p className="text-caption text-muted-foreground">В брифе про это ничего нет</p>
+        ) : null}
+        {stats.changed ? (
+          <span className="text-caption text-success tabular-nums">
+            поправлено: {stats.changed}
+          </span>
+        ) : null}
+        <ChevronDown
+          className={cn(
+            "ml-auto size-4 text-muted-foreground transition-transform",
+            collapsed && "-rotate-90",
           )}
-        </div>
-        <dl className="flex flex-col gap-1.5 px-4 py-3">
-          {rows.map((row) => (
-            <div key={row.key} className="grid grid-cols-[11rem_minmax(0,1fr)] gap-3 text-subhead">
-              <dt className="text-muted-foreground">{row.label}</dt>
-              <dd className="min-w-0 break-words">
-                {row.changed ? (
-                  <span className="flex flex-col gap-0.5">
+        />
+      </button>
+      {collapsed ? null : (
+        <div className="border-t border-border">
+          {rows.length ? (
+            <div className={cn("grid px-4 py-2 text-subhead [&>*>*]:pr-3", grid)}>
+              <div className="contents text-caption text-muted-foreground">
+                {withBrief ? <span /> : null}
+                <span className="py-1">Поле</span>
+                {withBrief ? <span className="py-1">Бриф из графика</span> : null}
+                <span className="py-1">Агент</span>
+              </div>
+              {rows.map((row) => (
+                <div
+                  key={row.key}
+                  className={cn(
+                    "contents [&>*]:border-t [&>*]:border-border/60 [&>*]:py-1.5",
+                    row.match === "differs" && "[&>*]:bg-primary/5",
+                  )}
+                >
+                  {withBrief ? <MatchMark match={row.match} /> : null}
+                  <span className="text-muted-foreground">{row.label}</span>
+                  {withBrief ? (
                     <span
-                      className="text-caption text-muted-foreground line-through"
-                      title="Так сделал агент"
+                      className={cn(
+                        "min-w-0 break-words",
+                        row.match === "absent" && "text-muted-foreground/60",
+                      )}
                     >
-                      {row.agent}
+                      {row.brief}
                     </span>
-                    <span
-                      className="rounded bg-success/10 px-1 text-foreground"
-                      title="Сейчас в админке"
-                    >
-                      {row.current}
-                    </span>
+                  ) : null}
+                  <span className="min-w-0 break-words">
+                    <AgentValue row={row} />
                   </span>
-                ) : (
-                  (row.current ?? row.agent)
-                )}
-              </dd>
+                </div>
+              ))}
             </div>
-          ))}
-        </dl>
-      </div>
+          ) : null}
+          {section.brief && filter === "all" ? (
+            <div className="border-t border-border bg-surface-2/30 px-4 py-2.5">
+              <span className="block text-caption font-semibold text-muted-foreground">
+                Ещё в брифе — текстом, не разложено по полям
+              </span>
+              <p className="mt-0.5 text-caption whitespace-pre-wrap">{section.brief}</p>
+            </div>
+          ) : null}
+        </div>
+      )}
     </section>
+  );
+}
+
+/** Сводка по задаче и фильтр строк: сколько как в брифе, иначе, без брифа, поправлено человеком. */
+export function SummaryBar({
+  stats,
+  withBrief,
+  filter,
+  onFilter,
+  hideEmpty,
+  onHideEmpty,
+  loading,
+}: {
+  stats: ReviewStats;
+  withBrief: boolean;
+  filter: RowFilter;
+  onFilter: (filter: RowFilter) => void;
+  hideEmpty: boolean;
+  onHideEmpty: (value: boolean) => void;
+  loading: boolean;
+}) {
+  const attention = stats.differs + stats.changed;
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg bg-surface px-4 py-2.5 ring-1 ring-border">
+      {withBrief ? (
+        <div className="flex flex-wrap items-center gap-3 text-caption tabular-nums">
+          <span className="flex items-center gap-1 text-success">
+            <Check className="size-3.5" /> как в брифе: {stats.match}
+          </span>
+          <span
+            className={cn(
+              "flex items-center gap-1",
+              stats.differs ? "text-primary" : "text-muted-foreground",
+            )}
+          >
+            <Diff className="size-3.5" /> не как в брифе: {stats.differs}
+          </span>
+          <span className="flex items-center gap-1 text-muted-foreground">
+            <CircleSlash className="size-3.5" /> в брифе нет: {stats.absent}
+          </span>
+        </div>
+      ) : (
+        <span className="text-caption text-muted-foreground">
+          Задача не из графика — сравнить не с чем, видно только сделанное агентом
+        </span>
+      )}
+      {stats.changed ? (
+        <span className="text-caption text-success tabular-nums">
+          поправлено вами: {stats.changed}
+        </span>
+      ) : null}
+      {loading ? (
+        <span className="flex items-center gap-1.5 text-caption text-muted-foreground">
+          <Loader2 className="size-3.5 animate-spin" /> загружаю задачу из админки
+        </span>
+      ) : null}
+      <div className="ml-auto flex items-center gap-3">
+        <Segmented<RowFilter>
+          size="sm"
+          value={filter}
+          onValueChange={onFilter}
+          options={[
+            { value: "all", label: "Все поля" },
+            { value: "attention", label: `Требуют внимания (${attention})` },
+          ]}
+          aria-label="Какие поля показать"
+        />
+        <CheckboxField
+          checked={hideEmpty}
+          onCheckedChange={(v) => onHideEmpty(v === true)}
+          label={<span className="text-caption">Скрыть пустые</span>}
+        />
+      </div>
+    </div>
   );
 }
 
@@ -439,6 +600,7 @@ function ReviewDetail({
   const [fixOpen, setFixOpen] = useState(false);
   const [reReview, setReReview] = useState(false);
   const [hideEmpty, setHideEmpty] = useState(true);
+  const [rowFilter, setRowFilter] = useState<RowFilter>("all");
   const taskId = item.ph_backend_id;
   const currentKey = ["review-task", domain, taskId];
 
@@ -457,10 +619,12 @@ function ReviewDetail({
 
   const agentTask = agentTaskOf(item);
   const currentTask = (current.data as TaskLike | undefined) ?? null;
-  const rows = agentTask ? buildReviewRows(agentTask, currentTask, ctx) : [];
+  const briefTask = useMemo(() => briefTaskOf(item), [item]);
+  const rows = agentTask ? buildReviewRows(agentTask, currentTask, ctx, briefTask) : [];
   const diff = reviewDiff(rows);
   const brief = briefOf(item);
   const sections = reviewSections(rows, brief);
+  const stats = reviewStats(rows);
   const state = String(currentTask?.state ?? "").toLowerCase();
 
   async function saveFix(payload: TaskPayloadEnvelope): Promise<unknown> {
@@ -487,13 +651,18 @@ function ReviewDetail({
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-start gap-3">
-        <div className="min-w-0 flex-1">
-          <h2 className="text-title-3">{itemName(item)}</h2>
+      <div className="flex flex-wrap items-start gap-3 rounded-lg bg-surface px-4 py-3 ring-1 ring-border">
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-title-2">{itemName(item)}</h2>
+            <StatusBadge item={item} />
+            {state ? (
+              <Badge variant={state === "draft" ? "neutral" : "accent"}>в админке: {state}</Badge>
+            ) : null}
+          </div>
           <p className="text-caption text-muted-foreground tabular-nums">
             #{taskId} · создана агентом {formatWhen(item.created_at)}
             {item.planner_task_id != null ? ` · задание графика #${item.planner_task_id}` : ""}
-            {state ? ` · в админке: ${state}` : ""}
           </p>
         </div>
         <Button
@@ -523,10 +692,14 @@ function ReviewDetail({
       ) : null}
 
       {item.notes ? (
-        <div className="flex gap-2 rounded-lg bg-primary/10 px-4 py-3 ring-1 ring-primary/30">
-          <Bot className="mt-0.5 size-4 shrink-0 text-primary" />
+        <div className="flex gap-2.5 rounded-lg bg-surface-2/50 px-4 py-3">
+          <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary">
+            <Bot className="size-3.5" />
+          </span>
           <div className="min-w-0">
-            <span className="block text-caption font-semibold">Пояснение агента</span>
+            <span className="block text-caption font-semibold text-muted-foreground">
+              Пояснение агента для проверяющего
+            </span>
             <p className="text-subhead whitespace-pre-wrap">{item.notes}</p>
           </div>
         </div>
@@ -553,12 +726,12 @@ function ReviewDetail({
       ) : null}
 
       {brief.general ? (
-        <div className="rounded-lg bg-surface-2/40 px-4 py-3 ring-1 ring-border">
-          <span className="mb-1 block text-caption font-semibold text-muted-foreground">
-            Бриф из графика — общее
-          </span>
-          <p className="text-caption whitespace-pre-wrap">{brief.general}</p>
-        </div>
+        <details className="rounded-lg bg-surface px-4 py-2.5 ring-1 ring-border">
+          <summary className="cursor-pointer text-caption font-semibold text-muted-foreground">
+            Бриф из графика — общее, не разложено по полям
+          </summary>
+          <p className="mt-1.5 text-caption whitespace-pre-wrap">{brief.general}</p>
+        </details>
       ) : null}
 
       {fixOpen && currentTask ? (
@@ -576,28 +749,35 @@ function ReviewDetail({
         </div>
       ) : null}
 
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-caption text-muted-foreground">
-          {current.isLoading ? (
-            <span className="inline-flex items-center gap-1.5">
-              <Loader2 className="size-3.5 animate-spin" /> Загружаю задачу из админки…
-            </span>
-          ) : currentTask ? (
-            "Зачёркнуто — как сделал агент, зелёным — как сейчас в админке"
-          ) : (
-            "Значения — как сделал агент"
-          )}
-        </span>
-        <CheckboxField
-          checked={hideEmpty}
-          onCheckedChange={(v) => setHideEmpty(v === true)}
-          label={<span className="text-caption">Скрыть пустые поля</span>}
-        />
-      </div>
+      <SummaryBar
+        stats={stats}
+        withBrief={!!briefTask}
+        filter={rowFilter}
+        onFilter={setRowFilter}
+        hideEmpty={hideEmpty}
+        onHideEmpty={setHideEmpty}
+        loading={current.isLoading}
+      />
+      {stats.changed ? (
+        <p className="-mt-1 px-1 text-caption text-muted-foreground">
+          Зачёркнуто — как сделал агент, зелёным — как сейчас в админке после вашей правки
+        </p>
+      ) : null}
 
       {sections.map((section) => (
-        <SectionCard key={section.id} section={section} hideEmpty={hideEmpty} />
+        <SectionCard
+          key={section.id}
+          section={section}
+          filter={rowFilter}
+          hideEmpty={hideEmpty}
+          withBrief={!!briefTask}
+        />
       ))}
+      {rowFilter === "attention" && !stats.differs && !stats.changed ? (
+        <p className="rounded-lg bg-success/10 px-4 py-3 text-subhead text-success">
+          Всё как в брифе, правок нет.
+        </p>
+      ) : null}
 
       {item.run_goal || item.run_summary ? (
         <details className="rounded-lg bg-surface px-4 py-3 ring-1 ring-border">
