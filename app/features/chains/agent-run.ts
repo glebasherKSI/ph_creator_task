@@ -496,19 +496,20 @@ export async function runAgent({
     return;
   }
 
-  // Выделение ограничивает работу: локальные черновики и задачи на бэке в статусе draft.
-  const selectedDrafts = store.selectedIds.filter((id) => {
-    const card = store.canvas[id];
-    if (!card) return false;
+  // Выделение — область работы целиком: читать можно любые выделенные задачи. Менять агент
+  // всё равно может только черновики — это проверяют сами инструменты правки.
+  const selected = store.selectedIds.filter((id) => store.canvas[id]);
+  const draftsInSelection = selected.filter((id) => {
+    const card = store.canvas[id]!;
     if (card.localOnly) return true;
     return String(card.full?.state ?? store.catalog[id]?.state ?? "").toLowerCase() === "draft";
-  });
+  }).length;
   const runId = newRunId();
   useAgentPanel.setState({ running: true, stopRequested: false, created: [], context: null });
-  if (selectedDrafts.length) {
+  if (selected.length) {
     push({
       kind: "note",
-      text: `Работаю только с выделенными черновиками: ${selectedDrafts.length}`,
+      text: `Работаю только с выделенными задачами: ${selected.length} (черновиков среди них: ${draftsInSelection})`,
     });
   }
 
@@ -530,11 +531,12 @@ export async function runAgent({
       runId,
       domain,
       refs: { meta, conditionsSchema, countries },
-      scope: selectedDrafts.length ? new Set(selectedDrafts) : null,
+      scope: selected.length ? new Set(selected) : null,
       ensureAuthenticated,
       onCreated: (entry) => useAgentPanel.setState((s) => ({ created: [...s.created, entry] })),
       backendDrafts: new Map(),
       createdBriefs: new Map(),
+      readCache: new Map(),
       askUser,
     };
     const opening = firstMessage(text, ctx, sessionMemory(turns));

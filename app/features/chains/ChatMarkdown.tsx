@@ -1,9 +1,16 @@
 /** Ответ консультанта с разметкой: #id задач на канве — чипы «показать на канве». */
-import { Fragment, useMemo } from "react";
+import { Check, Copy } from "lucide-react";
+import { Fragment, useMemo, useState } from "react";
 
 import { cn } from "@/lib/utils";
 
-import { type Block, type Inline, type ListItem, parseChatMarkdown } from "./chat-markdown";
+import {
+  type Block,
+  type Inline,
+  type ListItem,
+  parseChatMarkdown,
+  tableToTsv,
+} from "./chat-markdown";
 import { useChainsStore } from "./store";
 
 type FocusNode = (id: string) => void;
@@ -85,6 +92,58 @@ function List({
   );
 }
 
+function Table({
+  block,
+  onFocusNode,
+}: {
+  block: Extract<Block, { kind: "table" }>;
+  onFocusNode: FocusNode;
+}) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="max-h-96 overflow-auto rounded-md ring-1 ring-border">
+        <table className="w-max min-w-full border-collapse text-caption">
+          <thead className="sticky top-0 bg-surface-2">
+            <tr>
+              {block.head.map((cell, index) => (
+                <th key={index} className="px-2 py-1.5 text-left font-semibold whitespace-nowrap">
+                  <InlineNodes nodes={cell} onFocusNode={onFocusNode} />
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {block.rows.map((row, rowIndex) => (
+              <tr key={rowIndex} className="border-t border-border/60 align-top">
+                {row.map((cell, index) => (
+                  <td key={index} className="max-w-64 px-2 py-1">
+                    <InlineNodes nodes={cell} onFocusNode={onFocusNode} />
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <button
+        type="button"
+        onClick={() => {
+          void navigator.clipboard.writeText(tableToTsv(block.text)).then(() => {
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1200);
+          });
+        }}
+        className="flex cursor-pointer items-center gap-1 self-start rounded-chip px-1.5 py-0.5 text-caption text-muted-foreground transition-colors hover:bg-surface-2 hover:text-foreground"
+        title="С табуляцией — вставится в Google Таблицы или Excel по ячейкам"
+      >
+        {copied ? <Check className="size-3 text-success" /> : <Copy className="size-3" />}
+        {copied ? "Скопировано" : `Скопировать таблицу (${block.rows.length} строк)`}
+      </button>
+    </div>
+  );
+}
+
 function BlockNode({ block, onFocusNode }: { block: Block; onFocusNode: FocusNode }) {
   switch (block.kind) {
     case "heading":
@@ -107,6 +166,8 @@ function BlockNode({ block, onFocusNode }: { block: Block; onFocusNode: FocusNod
           {block.text}
         </pre>
       );
+    case "table":
+      return <Table block={block} onFocusNode={onFocusNode} />;
   }
 }
 

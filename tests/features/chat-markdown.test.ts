@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseChatMarkdown, parseInline } from "@/features/chains/chat-markdown";
+import { parseChatMarkdown, parseInline, tableToTsv } from "@/features/chains/chat-markdown";
 
 describe("parseInline", () => {
   it("splits bold, code and task refs; bold may hold refs and code", () => {
@@ -78,5 +78,39 @@ describe("parseChatMarkdown", () => {
       { kind: "code", text: "**не жирный** #1" },
     ]);
     expect(parseChatMarkdown("```json\n{}")).toEqual([{ kind: "code", text: "{}" }]);
+  });
+});
+
+describe("таблицы", () => {
+  it("шапка, строки, #id в ячейках; разделитель не строка; текст — для копирования", () => {
+    const blocks = parseChatMarkdown(
+      [
+        "Итог:",
+        "| Задача | Награда |",
+        "|---|:---:|",
+        "| #537 | **50** pts |",
+        "| #540 | `10` |",
+        "",
+        "Готово",
+      ].join("\n"),
+    );
+    expect(blocks.map((b) => b.kind)).toEqual(["paragraph", "table", "paragraph"]);
+    const table = blocks[1] as Extract<(typeof blocks)[number], { kind: "table" }>;
+    expect(table.rows).toHaveLength(2);
+    expect(table.rows[0]![0]).toEqual([{ kind: "task", id: "537" }]);
+    expect(table.text).toEqual([
+      ["Задача", "Награда"],
+      ["#537", "50 pts"],
+      ["#540", "10"],
+    ]);
+  });
+
+  it("копирование — табуляция между ячейками, без переводов строк внутри", () => {
+    expect(
+      tableToTsv([
+        ["a", "b\tc"],
+        ["d\ne", "f"],
+      ]),
+    ).toBe("a\tb c\nd e\tf");
   });
 });

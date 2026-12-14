@@ -30,7 +30,12 @@ import { logTaskEvent } from "@/lib/task-events";
 import { validateTaskPayload } from "@/lib/task-schema";
 import { SEQUENCE_TASK_TYPE } from "@/lib/constants";
 import { mapPlannerTaskToDraft } from "@/lib/graphic-task-map";
-import { buildPatchPayload, getGamificationTasksCondition } from "@/lib/tasks";
+import {
+  SEQUENCE_FIELD_OVERRIDES,
+  buildPatchPayload,
+  getGamificationTasksCondition,
+  isSequenceType,
+} from "@/lib/tasks";
 import type { Condition, GamificationTask, TaskAction, TaskLike } from "@/lib/types";
 
 import type { AgentToolDef } from "./agent-api";
@@ -74,6 +79,8 @@ export interface AgentContext {
   backendDrafts?: Map<string, BackendDraft>;
   /** Бриф задач, которые агент сам создал в этом запуске: id на бэке → тело черновика. */
   createdBriefs?: Map<string, TaskLike>;
+  /** Задачи, прочитанные read_tasks в этом запуске: следующие страницы и повторы не грузятся заново. */
+  readCache?: Map<string, TaskLike>;
   /** Вопрос пользователю в чате; ответ приходит, когда он выберет вариант или напишет свой. */
   askUser?: (question: AgentQuestion) => Promise<AgentAnswer>;
 }
@@ -287,9 +294,15 @@ export function applyDraftPatch(
   const gt = getGamificationTasksCondition(cardConditions ?? full.conditions);
   let conditions = cardConditions ?? (Array.isArray(full.conditions) ? full.conditions : []);
 
+  // У цепочек админка эти поля не хранит — сборка payload их обнулит, правка ничего не изменит.
+  const sequence = isSequenceType(fields.type ?? full.type);
   for (const [key, value] of Object.entries(fields)) {
     if (!EDITABLE.has(key)) {
       rejected.push(`${key}: поле нельзя менять`);
+      continue;
+    }
+    if (sequence && key in SEQUENCE_FIELD_OVERRIDES) {
+      rejected.push(`${key}: у задачи-цепочки (type: sequence) админка это поле не хранит`);
       continue;
     }
     if (ACTION_KEYS.has(key)) {
@@ -325,6 +338,8 @@ export function applyDraftPatch(
       next.locales = { ...(isRecord(full.locales) ? full.locales : {}), ...value };
     } else {
       next[key] = value;
+      // Объект tag (у шаблона — из админки, где его создали) форма читает раньше tag_id.
+      if (key === "tag_id") delete next.tag;
     }
     changed.push(key);
   }
@@ -748,6 +763,216 @@ async function listPackages(args: Record<string, unknown>) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Задачи с бэка на канву
+// ---------------------------------------------------------------------------
+
+const FIND_TASKS_PAGE = 50;
+// Каждая задача грузится из админки отдельным запросом — выборка за раз не безгранична.
+const ADD_TASKS_LIMIT = 300;
+
+/**
+ * Задачи каталога (его грузит кнопка «Загрузить задачи») по условию, в порядке каталога:
+ * слова — в названии, ID для фронта или id; state и type — точное совпадение.
+ */
+function matchCatalogTasks(args: Record<string, unknown>): string[] {
+  const query = String(args.query ?? "").trim();
+  const wantState = String(args.state ?? "")
+    .trim()
+    .toLowerCase();
+  const wantType = String(args.type ?? "").trim();
+  if (!query && !wantState && !wantType) {
+    throw new ToolError("Нужно условие: query (слова), state или type");
+  }
+  const state = useChainsStore.getState();
+  if (!state.catalogOrder.length) {
+    throw new ToolError(
+      "Каталог задач не загружен — попроси пользователя нажать «Загрузить задачи»",
+    );
+  }
+  const tasks = state.catalogOrder
+    .map((id) => state.catalog[id])
+    .filter((t) => t != null)
+    .filter((t) => (!wantState || t.state === wantState) && (!wantType || t.type === wantType));
+  if (!query) return tasks.map((t) => t.id);
+  return searchOptions(
+    tasks.map((t) => ({ id: t.id, name: `${t.name} ${t.frontend_identifier}` })),
+    query,
+  ).map(({ id }) => String(id));
+}
+
+/** Поиск по каталогу страницами по 50: total — сколько всего, next_offset — где следующая страница. */
+function findBackendTasks(args: Record<string, unknown>) {
+  const matched = matchCatalogTasks(args);
+  const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+  const state = useChainsStore.getState();
+  const page = matched.slice(offset, offset + FIND_TASKS_PAGE);
+  const next = offset + page.length;
+  return {
+    found: page.map((id) => {
+      const task = state.catalog[id]!;
+      return compactValue({
+        id: task.id,
+        name: task.name,
+        frontend_identifier: task.frontend_identifier,
+        state: task.state,
+        type: task.type,
+        on_canvas: Boolean(state.canvas[task.id]) || undefined,
+      });
+    }),
+    total: matched.length,
+    offset,
+    ...(next < matched.length
+      ? {
+          next_offset: next,
+          note: "Есть ещё — следующая страница с next_offset; чтобы добавить все на канву, вызови add_tasks_to_canvas с тем же условием",
+        }
+      : {}),
+  };
+}
+
+/**
+ * Задачи с бэка — на канву тем же путём, что каталог: загрузка, раскладка, связи.
+ * По ids или сразу всё по условию (query / state / type) — без перечисления сотни id.
+ */
+async function addTasksToCanvas(ctx: AgentContext, args: Record<string, unknown>) {
+  const byIds = Array.isArray(args.ids) && args.ids.length > 0;
+  const all = byIds
+    ? [...new Set((args.ids as unknown[]).map((id) => String(id).trim()))].filter(Boolean)
+    : matchCatalogTasks(args);
+  if (!all.length) {
+    return { added: [], note: byIds ? "ids пустые" : "По условию ничего не найдено" };
+  }
+  const ids = all.slice(0, ADD_TASKS_LIMIT);
+  const state = useChainsStore.getState();
+  const already = ids.filter((id) => state.canvas[id]);
+  const notInCatalog = ids.filter((id) => !state.canvas[id] && !state.catalog[id]);
+  const toAdd = ids.filter((id) => !state.canvas[id] && state.catalog[id]);
+  if (toAdd.length) await useChainsStore.getState().addToCanvas(toAdd);
+  const canvas = useChainsStore.getState().canvas;
+  const added = toAdd.filter((id) => canvas[id]);
+  // Загруженные по просьбе пользователя — тоже в работе агента, как черновики открытого пакета.
+  for (const id of [...added, ...already]) ctx.scope?.add(id);
+  const notes = [
+    notInCatalog.length
+      ? "Части id нет в каталоге: проверь id через find_backend_tasks или попроси загрузить каталог"
+      : "",
+    all.length > ADD_TASKS_LIMIT
+      ? `Найдено ${all.length}, добавлены первые ${ADD_TASKS_LIMIT} — уточни условие для остальных`
+      : "",
+  ].filter(Boolean);
+  return compactValue({
+    matched: all.length,
+    added_count: added.length,
+    added,
+    already_on_canvas: already,
+    failed: toAdd.filter((id) => !canvas[id]),
+    not_in_catalog: notInCatalog,
+    note: notes.join(". ") || undefined,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Только чтение: что на канве и полная настройка задач — для анализа, таблиц, проверок
+// ---------------------------------------------------------------------------
+
+const CANVAS_PAGE = 100;
+
+/** Все карточки на канве: черновики и задачи с бэка, страницами по 100. */
+function listCanvasTasks(args: Record<string, unknown>) {
+  const state = useChainsStore.getState();
+  const cards = Object.values(state.canvas);
+  const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+  const page = cards.slice(offset, offset + CANVAS_PAGE);
+  const next = offset + page.length;
+  return {
+    tasks: page.map((card) =>
+      compactValue({
+        id: card.id,
+        name: card.name,
+        frontend_identifier: card.frontend_identifier,
+        local_draft: card.localOnly || undefined,
+        state: card.localOnly ? undefined : canvasState(state, card.id) || undefined,
+        type: card.full?.type,
+      }),
+    ),
+    total: cards.length,
+    offset,
+    ...(next < cards.length ? { next_offset: next } : {}),
+  };
+}
+
+const READ_MAX_PAGE = 100;
+/** Ответ инструмента целиком уходит модели: страница режется по объёму, а не только по числу задач. */
+const READ_PAGE_CHARS = 30_000;
+const READ_CONCURRENCY = 6;
+
+async function loadForReading(ctx: AgentContext, ids: string[]) {
+  const cache = (ctx.readCache ??= new Map());
+  const state = useChainsStore.getState();
+  const failed: string[] = [];
+  const queue = ids.filter((id) => !cache.has(id) && !state.canvas[id]?.full);
+  const worker = async () => {
+    for (let id = queue.shift(); id; id = queue.shift()) {
+      try {
+        cache.set(id, await fetchTask(ctx.domain, id));
+      } catch {
+        failed.push(id);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: READ_CONCURRENCY }, worker));
+  // Задача на канве уже загружена — читаем оттуда, без запроса в админку.
+  const taskOf = (id: string): TaskLike | undefined => state.canvas[id]?.full ?? cache.get(id);
+  return { taskOf, failed };
+}
+
+/**
+ * Настройка задач целиком (любой статус) — только чтение. По ids или по условию каталога;
+ * fields — только нужные поля, тогда на страницу помещается больше задач.
+ */
+async function readTasks(ctx: AgentContext, args: Record<string, unknown>) {
+  const byIds = Array.isArray(args.ids) && args.ids.length > 0;
+  const all = byIds
+    ? [...new Set((args.ids as unknown[]).map((id) => String(id).trim()))].filter(Boolean)
+    : matchCatalogTasks(args);
+  const fields = Array.isArray(args.fields) ? args.fields.map(String).filter(Boolean) : [];
+  const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+  const candidates = all.slice(offset, offset + READ_MAX_PAGE);
+  const { taskOf, failed } = await loadForReading(ctx, candidates);
+
+  const tasks: unknown[] = [];
+  let size = 0;
+  let taken = 0;
+  for (const id of candidates) {
+    const task = taskOf(id);
+    taken += 1;
+    if (!task) continue;
+    const full: Record<string, unknown> = { id, state: task.state, ...fieldsForAgent(task) };
+    full.id = id; // строкой, как в остальных инструментах, а не числом из задачи
+    const view = fields.length
+      ? Object.fromEntries(
+          ["id", "name", ...fields].filter((key) => key in full).map((key) => [key, full[key]]),
+        )
+      : full;
+    size += JSON.stringify(view).length;
+    tasks.push(view);
+    if (size > READ_PAGE_CHARS) break;
+  }
+  const next = offset + taken;
+  return compactValue({
+    tasks,
+    total: all.length,
+    offset,
+    next_offset: next < all.length ? next : undefined,
+    failed: failed.length ? failed : undefined,
+    note:
+      next < all.length
+        ? "Это не все задачи — прочитай следующие страницы с next_offset, прежде чем делать выводы обо всех"
+        : undefined,
+  });
+}
+
 async function openPackage(ctx: AgentContext, args: Record<string, unknown>) {
   const packageId = Number(args.package_id);
   if (!Number.isInteger(packageId) || packageId <= 0) throw new ToolError("Нужен package_id");
@@ -1151,7 +1376,35 @@ function tool(
   };
 }
 
+/** Условие выборки задач каталога — общее у поиска и добавления на канву. */
+const CATALOG_FILTER = {
+  query: {
+    type: "string",
+    description: "Слова из названия, ID для фронта или id; совпасть должны все",
+  },
+  state: { type: "string", description: "Статус задачи, например draft или active" },
+  type: { type: "string", description: "Тип задачи: interactive, achievement, sequence" },
+  offset: { type: "integer", description: "С какой задачи страница (next_offset прошлого ответа)" },
+};
+
 export const AGENT_TOOLS: AgentToolDef[] = [
+  tool(
+    "list_canvas_tasks",
+    "Что сейчас на канве: черновики и задачи с бэка — id, название, ID для фронта, статус, тип. Страницы по 100.",
+    { offset: CATALOG_FILTER.offset },
+  ),
+  tool(
+    "read_tasks",
+    "Только чтение: полная настройка задач в любом статусе (таргетинг, действия, награды, даты, тексты) — " +
+      "для анализа, таблиц и проверок. По ids или по условию как в find_backend_tasks. fields — только нужные " +
+      "поля (имена как в get_draft: conditions, serialized_main_actions, main_bonus_group_id, available_from…), " +
+      "тогда задач на странице больше. Страница режется по объёму: next_offset — следующая.",
+    {
+      ids: { type: "array", items: { type: "string" }, description: "id задач" },
+      ...CATALOG_FILTER,
+      fields: { type: "array", items: { type: "string" }, description: "Какие поля вернуть" },
+    },
+  ),
   tool(
     "list_drafts",
     "Локальные черновики на канве (ещё не созданы на бэке): название, связи, ошибки схемы и чего не хватает по брифу.",
@@ -1290,6 +1543,29 @@ export const AGENT_TOOLS: AgentToolDef[] = [
     },
     ["question", "options"],
   ),
+  tool(
+    "find_backend_tasks",
+    "Найти уже созданные задачи админки PromoHub в загруженном каталоге: по словам (название, ID для фронта, id), " +
+      "статусу и/или типу. Страницы по 50: total — сколько всего, next_offset — следующая страница. " +
+      "Отдаёт id, статус, тип и есть ли задача на канве.",
+    CATALOG_FILTER,
+  ),
+  tool(
+    "add_tasks_to_canvas",
+    "Добавить уже созданные задачи админки на канву (со связями между ними) — чтобы посмотреть их или поправить " +
+      "черновики (статус draft; другие статусы агент не меняет). Либо ids, либо условие как в find_backend_tasks — " +
+      `тогда добавятся все найденные сразу, до ${ADD_TASKS_LIMIT}.`,
+    {
+      ids: {
+        type: "array",
+        items: { type: "string" },
+        description: "id задач из find_backend_tasks",
+      },
+      query: CATALOG_FILTER.query,
+      state: CATALOG_FILTER.state,
+      type: CATALOG_FILTER.type,
+    },
+  ),
   tool("list_packages", "Пакеты задач в Promo Graphic.", {
     status: {
       type: "string",
@@ -1333,6 +1609,14 @@ export async function runAgentTool(
       return searchDocs(args);
     case "read_doc":
       return readDoc(ctx, args);
+    case "list_canvas_tasks":
+      return listCanvasTasks(args);
+    case "read_tasks":
+      return readTasks(ctx, args);
+    case "find_backend_tasks":
+      return findBackendTasks(args);
+    case "add_tasks_to_canvas":
+      return addTasksToCanvas(ctx, args);
     case "list_packages":
       return listPackages(args);
     case "open_package":
@@ -1373,6 +1657,18 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
       return "Спрашиваю вас";
     case "find_examples":
       return `Смотрю, как люди настраивали ${[args.action, args.query].filter(Boolean).join(" · ")}`;
+    case "list_canvas_tasks":
+      return "Смотрю, что на канве";
+    case "read_tasks":
+      return Array.isArray(args.ids) && args.ids.length
+        ? `Читаю задачи: ${args.ids.length}${args.offset ? ` · с ${String(args.offset)}` : ""}`
+        : `Читаю задачи по условию: ${[args.query, args.state, args.type].filter(Boolean).join(" · ")}${args.offset ? ` · с ${String(args.offset)}` : ""}`;
+    case "find_backend_tasks":
+      return `Ищу задачи в админке: «${String(args.query ?? "")}»`;
+    case "add_tasks_to_canvas":
+      return Array.isArray(args.ids) && args.ids.length
+        ? `Добавляю на канву: ${args.ids.length > 5 ? `${args.ids.length} задач` : args.ids.map((id) => `#${String(id)}`).join(", ")}`
+        : `Добавляю на канву всё по условию: ${[args.query, args.state, args.type].filter(Boolean).join(" · ")}`;
     case "list_packages":
       return "Смотрю пакеты в графике";
     case "open_package":

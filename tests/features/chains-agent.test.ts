@@ -247,6 +247,245 @@ describe("applyDraftPatch", () => {
   });
 });
 
+describe("задачи с бэка на канву", () => {
+  const entry = (id: string, name: string, front: string, state = "draft") => ({
+    id,
+    name,
+    frontend_identifier: front,
+    state,
+    type: "interactive",
+    available_from: null,
+    available_till: null,
+    main_bonus_group_id: null,
+  });
+
+  beforeEach(() => {
+    useChainsStore.setState({
+      catalog: {
+        "10": entry("10", "T10", "t10", "active"),
+        "537": entry("537", "Золотая лихорадка LEGEND", "Default_sport_task22"),
+        "540": entry("540", "Хет-трик Тест", "Default_sport_task23"),
+      },
+      catalogOrder: ["10", "537", "540"],
+    });
+  });
+
+  it("find_backend_tasks ищет по названию и ID для фронта, отмечает, что уже на канве", async () => {
+    const byName = (await runAgentTool(ctx(), "find_backend_tasks", { query: "хет-трик" })) as {
+      found: Array<{ id: string }>;
+    };
+    expect(byName.found).toEqual([
+      {
+        id: "540",
+        name: "Хет-трик Тест",
+        frontend_identifier: "Default_sport_task23",
+        state: "draft",
+        type: "interactive",
+      },
+    ]);
+    const onCanvas = (await runAgentTool(ctx(), "find_backend_tasks", { query: "t10" })) as {
+      found: Array<{ on_canvas?: boolean }>;
+    };
+    expect(onCanvas.found[0]!.on_canvas).toBe(true);
+  });
+
+  it("add_tasks_to_canvas грузит задачи на канву и берёт их в работу агента", async () => {
+    fetchTask.mockImplementation(async (_domain: string, id: string) => ({
+      id: Number(id),
+      name: "Хет-трик Тест",
+      state: "draft",
+      conditions: [],
+    }));
+    const run = ctx(["local_b"]);
+    const result = await runAgentTool(run, "add_tasks_to_canvas", { ids: ["540", "10", "999"] });
+    expect(result).toEqual({
+      matched: 3,
+      added_count: 1,
+      added: ["540"],
+      already_on_canvas: ["10"],
+      not_in_catalog: ["999"],
+      note: expect.stringMatching(/нет в каталоге/),
+    });
+    expect(useChainsStore.getState().canvas["540"]).toMatchObject({ name: "Хет-трик Тест" });
+    expect(run.scope?.has("540")).toBe(true);
+    await expect(runAgentTool(ctx(), "add_tasks_to_canvas", { ids: [] })).rejects.toThrow(
+      /Нужно условие/,
+    );
+  });
+
+  it("116 задач по условию: поиск страницами, на канву — все одним вызовом", async () => {
+    const many = Array.from({ length: 116 }, (_, i) =>
+      entry(String(1000 + i), `SEASON 7 задача ${i}`, `s7_${i}`),
+    );
+    useChainsStore.setState((s) => ({
+      catalog: { ...s.catalog, ...Object.fromEntries(many.map((t) => [t.id, t])) },
+      catalogOrder: [...s.catalogOrder, ...many.map((t) => t.id)],
+    }));
+
+    const first = (await runAgentTool(ctx(), "find_backend_tasks", {
+      query: "season 7",
+      state: "draft",
+    })) as { found: unknown[]; total: number; next_offset?: number };
+    expect(first).toMatchObject({ total: 116, offset: 0, next_offset: 50 });
+    expect(first.found).toHaveLength(50);
+    const last = (await runAgentTool(ctx(), "find_backend_tasks", {
+      query: "season 7",
+      offset: 100,
+    })) as { found: unknown[]; next_offset?: number };
+    expect(last.found).toHaveLength(16);
+    expect(last.next_offset).toBeUndefined();
+
+    fetchTask.mockImplementation(async (_domain: string, id: string) => ({
+      id: Number(id),
+      name: `задача ${id}`,
+      state: "draft",
+      conditions: [],
+    }));
+    const result = (await runAgentTool(ctx(), "add_tasks_to_canvas", { query: "season 7" })) as {
+      matched: number;
+      added_count: number;
+    };
+    expect(result).toMatchObject({ matched: 116, added_count: 116 });
+    expect(Object.keys(useChainsStore.getState().canvas)).toHaveLength(3 + 116);
+  });
+});
+
+describe("только чтение: канва и настройка задач", () => {
+  const entry = (id: string, name: string, state = "active") => ({
+    id,
+    name,
+    frontend_identifier: `f_${id}`,
+    state,
+    type: "interactive",
+    available_from: null,
+    available_till: null,
+    main_bonus_group_id: null,
+  });
+
+  it("list_canvas_tasks — черновики и задачи с бэка", () => {
+    useChainsStore.setState((s) => ({
+      canvas: {
+        ...s.canvas,
+        "10": { ...s.canvas["10"]!, full: { id: 10, state: "active", type: "interactive" } },
+      },
+    }));
+    const result = runAgentTool(ctx(), "list_canvas_tasks", {}) as unknown as Promise<{
+      tasks: Array<Record<string, unknown>>;
+      total: number;
+    }>;
+    return result.then(({ tasks, total }) => {
+      expect(total).toBe(3);
+      expect(tasks).toContainEqual({
+        id: "10",
+        name: "T10",
+        frontend_identifier: "t10",
+        state: "active",
+        type: "interactive",
+      });
+      expect(tasks).toContainEqual(expect.objectContaining({ id: "local_a", local_draft: true }));
+    });
+  });
+
+  it("read_tasks: с канвы — без запросов, остальное — из админки; fields — только нужное", async () => {
+    useChainsStore.setState((s) => ({
+      catalog: { "10": entry("10", "T10"), "700": entry("700", "Активная") },
+      catalogOrder: ["10", "700"],
+      canvas: {
+        ...s.canvas,
+        "10": { ...s.canvas["10"]!, full: { id: 10, name: "T10", state: "active", priority: 2 } },
+      },
+    }));
+    fetchTask.mockResolvedValue({
+      id: 700,
+      name: "Активная",
+      state: "active",
+      priority: 4,
+      hidden: false,
+    });
+    const result = (await runAgentTool(ctx(), "read_tasks", {
+      state: "active",
+      fields: ["priority"],
+    })) as { tasks: unknown[]; total: number };
+    expect(fetchTask).toHaveBeenCalledTimes(1);
+    expect(fetchTask).toHaveBeenCalledWith("admin.example.com", "700");
+    expect(result).toEqual({
+      tasks: [
+        { id: "10", name: "T10", priority: 2 },
+        { id: "700", name: "Активная", priority: 4 },
+      ],
+      total: 2,
+      offset: 0,
+    });
+  });
+
+  it("116 задач — страницами, вторая не грузит первую заново", async () => {
+    const many = Array.from({ length: 116 }, (_, i) => entry(String(2000 + i), `Задача ${i}`));
+    useChainsStore.setState({
+      catalog: Object.fromEntries(many.map((t) => [t.id, t])),
+      catalogOrder: many.map((t) => t.id),
+    });
+    fetchTask.mockImplementation(async (_d: string, id: string) => ({
+      id: Number(id),
+      name: `Задача ${id}`,
+      state: "active",
+    }));
+    const run = { ...ctx(), readCache: new Map() };
+    const first = (await runAgentTool(run, "read_tasks", {
+      state: "active",
+      fields: ["state"],
+    })) as {
+      tasks: unknown[];
+      next_offset?: number;
+      note?: string;
+    };
+    expect(first.tasks).toHaveLength(100);
+    expect(first.next_offset).toBe(100);
+    expect(first.note).toMatch(/не все задачи/);
+    const second = (await runAgentTool(run, "read_tasks", {
+      state: "active",
+      fields: ["state"],
+      offset: 100,
+    })) as { tasks: unknown[]; next_offset?: number };
+    expect(second.tasks).toHaveLength(16);
+    expect(second.next_offset).toBeUndefined();
+    expect(fetchTask).toHaveBeenCalledTimes(116);
+  });
+});
+
+describe("шаблон из другого проекта", () => {
+  it("новый tag_id не перекрывается старым объектом tag из чужой админки", () => {
+    const full = draftBody({ tag: { id: 20999, name: "lex_tag" }, tag_id: 20999 });
+    const patch = applyDraftPatch(full, [], { tag_id: 1075 });
+    expect(patch.changed).toEqual(["tag_id"]);
+    expect(patch.full.tag).toBeUndefined();
+    useChainsStore.setState((s) => ({
+      canvas: { ...s.canvas, local_a: { ...s.canvas.local_a!, full: patch.full } },
+    }));
+    const built = buildDraftPayload(useChainsStore.getState(), "local_a", { meta: META });
+    expect(built!.payload.gamification_task.tag_id).toBe(1075);
+  });
+
+  it("у цепочки поля, которые админка не хранит, отклоняются, остальные правятся", () => {
+    const patch = applyDraftPatch(draftBody({ type: "sequence" }), [], {
+      conditions: [{ fraud: false }],
+      events: ["scheduler"],
+      name: "Мультикомбо",
+    });
+    expect(patch.changed).toEqual(["name"]);
+    expect(patch.rejected).toEqual([
+      expect.stringMatching(/^conditions: у задачи-цепочки/),
+      expect.stringMatching(/^events: у задачи-цепочки/),
+    ]);
+    // сменить тип и задать условия одной правкой можно
+    expect(
+      applyDraftPatch(draftBody({ type: "sequence" }), [], {
+        type: "interactive",
+        conditions: [{ fraud: false }],
+      }).changed,
+    ).toEqual(["type", "conditions"]);
+  });
+});
+
 describe("взгляд агента на черновик", () => {
   it("подсказки по брифу", () => {
     const source = draftBody({ _plannerPrerequisiteId: 3 });
@@ -285,6 +524,8 @@ describe("взгляд агента на черновик", () => {
 describe("инструменты", () => {
   it("описания инструментов — function с объектом параметров", () => {
     expect(AGENT_TOOLS.map((t) => t.function.name)).toEqual([
+      "list_canvas_tasks",
+      "read_tasks",
       "list_drafts",
       "get_draft",
       "update_draft",
@@ -296,6 +537,8 @@ describe("инструменты", () => {
       "read_doc",
       "find_examples",
       "ask_user",
+      "find_backend_tasks",
+      "add_tasks_to_canvas",
       "list_packages",
       "open_package",
     ]);
@@ -796,7 +1039,7 @@ describe("цикл агента", () => {
     expect(finishAgentRun).toHaveBeenCalledWith(second.run_id, "done", "- Готово", null);
   });
 
-  it("выделенные черновики ограничивают область; стоп — после текущего шага", async () => {
+  it("выделение — область работы целиком, не только черновики; стоп — после текущего шага", async () => {
     useChainsStore.setState({ selectedIds: ["local_b", "10"] });
     agentStep.mockImplementation(async () => {
       useAgentPanel.getState().requestStop();
@@ -811,7 +1054,11 @@ describe("цикл агента", () => {
     await runAgent({ goal: "Создай", ensureAuthenticated: async () => true });
     expect(agentStep).toHaveBeenCalledTimes(1);
     const first = agentStep.mock.calls[0]![0] as { messages: AgentMessage[] };
-    expect(first.messages[0]!.content).toMatch(/только выделенные задачи: local_b/);
+    // активная #10 тоже в области: её можно читать и сводить в таблицу, менять — нет
+    expect(first.messages[0]!.content).toMatch(/только выделенные задачи: local_b, 10/);
+    expect(useAgentPanel.getState().entries[1]).toMatchObject({
+      text: "Работаю только с выделенными задачами: 2 (черновиков среди них: 1)",
+    });
     expect(finishAgentRun.mock.calls[0]![1]).toBe("stopped");
   });
 

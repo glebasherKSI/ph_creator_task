@@ -1,7 +1,8 @@
 /**
  * Разметка ответов консультанта: небольшое подмножество markdown → дерево для React.
  * Свой разбор вместо библиотеки: HTML из ответа модели никогда не попадает в DOM, а нужны
- * только абзацы, подзаголовки, списки (один уровень вложенности), **жирный**, `код` и #id задач.
+ * только абзацы, подзаголовки, списки (один уровень вложенности), таблицы, **жирный**, `код`
+ * и #id задач.
  */
 
 export type Inline =
@@ -20,7 +21,9 @@ export type Block =
   | { kind: "heading"; inline: Inline[] }
   | { kind: "paragraph"; inline: Inline[] }
   | { kind: "list"; ordered: boolean; items: ListItem[] }
-  | { kind: "code"; text: string };
+  | { kind: "code"; text: string }
+  /** text — те же ячейки простым текстом: для копирования таблицы в Google Таблицы / Excel. */
+  | { kind: "table"; head: Inline[][]; rows: Inline[][][]; text: string[][] };
 
 const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(#(?:local_[\w-]+|\d+))/g;
 const HEADING = /^#{1,6}\s+(.*)$/;
@@ -46,11 +49,57 @@ export function parseInline(text: string, allowBold = true): Inline[] {
   return out;
 }
 
+const TABLE_SEPARATOR = /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/;
+
+// shortcut: «|» внутри ячейки не экранируется — модель такие таблицы почти не пишет.
+function tableCells(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((cell) => cell.trim());
+}
+
+/** Ячейка простым текстом: без разметки, #id остаётся. */
+export function inlineText(nodes: Inline[]): string {
+  return nodes
+    .map((node) => {
+      if (node.kind === "bold") return inlineText(node.children);
+      if (node.kind === "task") return `#${node.id}`;
+      if (node.kind === "br") return " ";
+      return node.text;
+    })
+    .join("");
+}
+
+/** Таблица с табуляцией между ячейками — так она вставляется в Google Таблицы и Excel по ячейкам. */
+export function tableToTsv(rows: string[][]): string {
+  return rows.map((row) => row.map((cell) => cell.replace(/[\t\n]+/g, " ")).join("\t")).join("\n");
+}
+
 export function parseChatMarkdown(source: string): Block[] {
   const blocks: Block[] = [];
   let paragraph: string[] = [];
   let list: Extract<Block, { kind: "list" }> | null = null;
   let code: string[] | null = null;
+  let table: string[] | null = null;
+
+  const flushTable = () => {
+    if (!table) return;
+    const lines = table.filter((line) => !TABLE_SEPARATOR.test(line.trim()));
+    table = null;
+    // Первая строка — заголовок, если за ней шла строка-разделитель.
+    const [first, ...rest] = lines.map((line) => tableCells(line).map((cell) => parseInline(cell)));
+    if (!first) return;
+    const all = [first, ...rest];
+    blocks.push({
+      kind: "table",
+      head: first,
+      rows: rest,
+      text: all.map((row) => row.map(inlineText)),
+    });
+  };
 
   const flushParagraph = () => {
     if (!paragraph.length) return;
@@ -78,6 +127,12 @@ export function parseChatMarkdown(source: string): Block[] {
       continue;
     }
     const line = raw.trimEnd();
+    if (line.trim().startsWith("|")) {
+      flushAll();
+      (table ??= []).push(line);
+      continue;
+    }
+    flushTable();
     if (line.trim().startsWith("```")) {
       flushAll();
       code = [];
@@ -123,6 +178,7 @@ export function parseChatMarkdown(source: string): Block[] {
     paragraph.push(line.trim());
   }
   if (code) blocks.push({ kind: "code", text: (code as string[]).join("\n") });
+  flushTable();
   flushParagraph();
   return blocks;
 }
