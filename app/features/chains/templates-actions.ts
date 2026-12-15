@@ -17,6 +17,7 @@ import { useLabelsStore } from "./labels-store";
 import { fetchTasksForCanvas, useChainsStore } from "./store";
 import {
   type FlowViewport,
+  addTemplateDrafts,
   buildLocalDraftTemplateFromSourceTemplate,
   buildLocalDraftTemplateFromTask,
   buildTemplateSaveToastMessage,
@@ -207,6 +208,59 @@ export async function applyCanvasTemplate(
     viewport: flowViewportFromTemplate(template.viewport),
     message,
     warning: plan.missing.length > 0,
+  };
+}
+
+export interface AddTemplateResult {
+  drafts: string[];
+  fromBackend: string[];
+  alreadyOnCanvas: string[];
+  /** Нет в каталоге, не загрузились или черновик без тела. */
+  missing: string[];
+}
+
+/** Добавляет шаблон к тому, что уже на канве (applyCanvasTemplate канву заменяет). */
+export async function addTemplateToCanvas(
+  template: CanvasTemplate,
+  { ensureAuthenticated }: ApplyTemplateOptions,
+): Promise<AddTemplateResult> {
+  const domain = useChainsStore.getState().domain;
+  if (!domain) throw new Error("Выберите домен");
+  const before = useChainsStore.getState().canvas;
+  const ids = Object.keys(template.canvas ?? {});
+  const catalogIds = templateCatalogIds(template).filter((id) => !before[id]);
+  if (catalogIds.length) {
+    if (!(await ensureAuthenticated(domain))) {
+      throw new Error("Вход не выполнен — задачи шаблона не загружены");
+    }
+    await ensureCatalogHas(catalogIds);
+    try {
+      await useChainsStore.getState().addToCanvas(catalogIds);
+    } catch (err) {
+      // Часть задач не загрузилась — остальные уже на канве, недостающие попадут в missing.
+      if (!catalogIds.some((id) => useChainsStore.getState().canvas[id])) throw err;
+    }
+    if (useChainsStore.getState().domain !== domain) {
+      throw new Error("Пока шаблон загружался, выбрали другой домен");
+    }
+  }
+  useChainsStore.setState((s) => {
+    const plan = planTemplateCanvas(template, s.catalog);
+    return addTemplateDrafts(
+      s,
+      template,
+      plan.draftIds.map((id) => plan.placed[id]!),
+    );
+  });
+  await useChainsStore.getState().persistPositions();
+
+  const after = useChainsStore.getState().canvas;
+  const added = ids.filter((id) => !before[id] && after[id]);
+  return {
+    drafts: added.filter((id) => after[id]!.localOnly),
+    fromBackend: added.filter((id) => !after[id]!.localOnly),
+    alreadyOnCanvas: ids.filter((id) => before[id]),
+    missing: ids.filter((id) => !after[id]),
   };
 }
 

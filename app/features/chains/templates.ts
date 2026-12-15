@@ -13,10 +13,12 @@ import {
   type GraphState,
   type GtConfig,
   DEFAULT_GT_CONFIG,
+  addEdge,
   newLocalDraftId,
   syncConditionsFromEdges,
 } from "./graph";
 import { GRID_START_X, GRID_START_Y } from "./layout";
+import { nextStackOrigin } from "./packages";
 import { type CatalogTask, HEADER_COLORS } from "./store";
 
 export const MIN_ZOOM = 0.2;
@@ -326,6 +328,38 @@ export function restoreGraphFromTemplate(state: GraphState, template: CanvasTemp
   let next: GraphState = { ...state, edges, targetConfigs };
   for (const id of Object.keys(next.canvas)) next = syncConditionsFromEdges(next, id);
   return next;
+}
+
+/**
+ * Черновики шаблона — к тому, что уже на канве: под нижней карточкой, со связями и настройками
+ * из шаблона. Карточки и связи, которые уже были, не меняются; цели грязными не помечаются —
+ * как при обычной загрузке шаблона.
+ */
+export function addTemplateDrafts(
+  state: GraphState,
+  template: CanvasTemplate,
+  drafts: CanvasTask[],
+): GraphState {
+  const fresh = drafts.filter((task) => !state.canvas[task.id]);
+  if (!fresh.length) return state;
+  const origin = nextStackOrigin(state.canvas);
+  const dx = origin.x - Math.min(...fresh.map((task) => task.x));
+  const dy = origin.y - Math.min(...fresh.map((task) => task.y));
+  const canvas = { ...state.canvas };
+  for (const task of fresh) canvas[task.id] = { ...task, x: task.x + dx, y: task.y + dy };
+
+  const freshIds = new Set(fresh.map((task) => task.id));
+  const targetConfigs = { ...state.targetConfigs };
+  for (const [id, cfg] of Object.entries(template.targetConfigs ?? {})) {
+    if (freshIds.has(id)) targetConfigs[id] = gtConfigFromTemplate(cfg);
+  }
+  let next: GraphState = { ...state, canvas, targetConfigs };
+  for (const edge of template.edges ?? []) {
+    const from = String(edge.from);
+    const to = String(edge.to);
+    if (freshIds.has(from) || freshIds.has(to)) next = addEdge(next, from, to);
+  }
+  return { ...next, dirtyTargets: state.dirtyTargets };
 }
 
 export interface DraftTemplateOptions {

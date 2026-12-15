@@ -97,6 +97,7 @@ const {
   useAgentPanel,
 } = await import("@/features/chains/agent-run");
 const { parseConditionsSchema } = await import("@/lib/conditions-schema");
+const { upsertDomainCanvasTemplate } = await import("@/lib/storage");
 
 function draftBody(extra: TaskLike = {}): TaskLike {
   return {
@@ -486,6 +487,132 @@ describe("шаблон из другого проекта", () => {
   });
 });
 
+describe("шаблоны на канву", () => {
+  const schema = parseConditionsSchema(
+    { conditions: [{ name: "groups", type: "groups", collection: [{ id: 101, name: "VIP" }] }] },
+    "api",
+  );
+  const foreignCtx = () => {
+    const base = ctx(["local_a"]);
+    return { ...base, refs: { ...base.refs, conditionsSchema: schema } };
+  };
+
+  beforeEach(async () => {
+    await upsertDomainCanvasTemplate("admin.example.com", {
+      id: "tpl",
+      name: "SEASON 8",
+      domain: "admin.example.com",
+      sourceDomain: "lex.example.com",
+      createdAt: "2026-11-01T00:00:00Z",
+      updatedAt: "2026-11-01T00:00:00Z",
+      canvas: {
+        local_x: { x: 500, y: 900, localOnly: true },
+        local_y: { x: 900, y: 900, localOnly: true },
+      },
+      edges: [{ from: "local_x", to: "local_y" }],
+      targetConfigs: { local_y: { type: "enabled", extra_type: "and", only_completed: true } },
+      labels: [],
+      viewport: { x: 0, y: 0, scale: 1 },
+      taskBodies: {
+        local_x: draftBody({
+          name: "X",
+          conditions: [{ groups: { type: "enabled", extra_type: "or", list: ["1", "2"] } }],
+        }),
+        local_y: draftBody({
+          name: "Y",
+          conditions: [{ gamification_tasks: { list: ["70"], type: "enabled" } }],
+        }),
+      },
+    });
+    graphicApiGet.mockResolvedValue({
+      items: [
+        { id: "1", name: "vip" },
+        { id: "2", name: "Lex only" },
+      ],
+    });
+  });
+
+  it("добавляет к канве, переводит id и не даёт создать, пока не решено, чем заменить", async () => {
+    const c = foreignCtx();
+    const before = useChainsStore.getState();
+    const result = (await runAgentTool(c, "open_template", { template_id: "tpl" })) as {
+      new_drafts: string[];
+      unresolved: { id: string; drafts: string[] }[];
+    };
+    expect(graphicApiGet).toHaveBeenCalledWith("/api/promohub-planner/groups", {
+      domain: "lex.example.com",
+      ids: "1,2",
+      include_removed: true,
+    });
+    expect(result.new_drafts).toEqual(["local_x", "local_y"]);
+    expect(result.unresolved).toEqual([
+      expect.objectContaining({ id: "2", name: "Lex only", drafts: ["local_x"] }),
+    ]);
+
+    const state = useChainsStore.getState();
+    for (const id of ["10", "local_a", "local_b"]) {
+      expect(state.canvas[id]).toEqual(before.canvas[id]);
+    }
+    expect(state.canvas.local_x!.y).toBeGreaterThan(state.canvas.local_a!.y);
+    expect(state.canvas.local_y!.x - state.canvas.local_x!.x).toBe(400);
+    expect(state.edges).toEqual([
+      { from: "local_a", to: "local_b" },
+      { from: "local_x", to: "local_y" },
+    ]);
+    expect(state.targetConfigs.local_y).toMatchObject({ extra_type: "and" });
+    expect(state.dirtyTargets).toEqual([]);
+    // Предшественник — только черновик шаблона, чужой #70 не остался.
+    expect(JSON.stringify(state.canvas.local_y)).not.toContain('"70"');
+
+    const blocked = (await runAgentTool(c, "create_draft_on_backend", { id: "local_x" })) as {
+      ok: boolean;
+      errors: string[];
+    };
+    expect(blocked.ok).toBe(false);
+    expect(blocked.errors[0]).toContain("Lex only");
+    expect(createTask).not.toHaveBeenCalled();
+
+    await runAgentTool(c, "update_draft", {
+      id: "local_x",
+      fields: { conditions: [{ groups: { type: "enabled", extra_type: "or", list: ["101"] } }] },
+    });
+    createTask.mockResolvedValue({ newId: 500, task: { id: 500, name: "X", conditions: [] } });
+    const created = (await runAgentTool(c, "create_draft_on_backend", { id: "local_x" })) as {
+      ok: boolean;
+    };
+    expect(created.ok).toBe(true);
+    expect(JSON.stringify(createTask.mock.calls[0])).not.toContain("_foreignIds");
+  });
+
+  it("повторное открытие не дублирует; список — с исходным проектом", async () => {
+    const c = foreignCtx();
+    await runAgentTool(c, "open_template", { template_id: "tpl" });
+    const again = (await runAgentTool(c, "open_template", { template_id: "tpl" })) as Record<
+      string,
+      unknown
+    >;
+    expect(again.new_drafts).toBeUndefined();
+    expect(again.already_on_canvas).toEqual(["local_x", "local_y"]);
+    expect(again.already_untranslated).toBeUndefined();
+    const list = (await runAgentTool(c, "list_templates", {})) as { templates: unknown[] };
+    expect(list.templates).toEqual([
+      expect.objectContaining({ id: "tpl", tasks: 2, links: 1, source_domain: "lex.example.com" }),
+    ]);
+  });
+
+  it("без справочников или графика — отказ, канва не меняется", async () => {
+    const before = useChainsStore.getState().canvas;
+    await expect(runAgentTool(ctx(), "open_template", { template_id: "tpl" })).rejects.toThrow(
+      /справочники/,
+    );
+    graphicApiGet.mockRejectedValue(new Error("нет сети"));
+    await expect(
+      runAgentTool(foreignCtx(), "open_template", { template_id: "tpl" }),
+    ).rejects.toThrow("нет сети");
+    expect(useChainsStore.getState().canvas).toBe(before);
+  });
+});
+
 describe("взгляд агента на черновик", () => {
   it("подсказки по брифу", () => {
     const source = draftBody({ _plannerPrerequisiteId: 3 });
@@ -541,6 +668,8 @@ describe("инструменты", () => {
       "add_tasks_to_canvas",
       "list_packages",
       "open_package",
+      "list_templates",
+      "open_template",
     ]);
     for (const t of AGENT_TOOLS) expect(t.function.parameters.type).toBe("object");
   });

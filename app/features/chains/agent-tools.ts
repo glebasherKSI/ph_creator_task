@@ -25,6 +25,7 @@ import {
   typeLabel,
 } from "@/lib/labels-ru";
 import type { ParsedTaskMeta } from "@/lib/meta";
+import { getDomainCanvasTemplates } from "@/lib/storage";
 import { createTask, fetchTask, updateTask } from "@/lib/task-api";
 import { logTaskEvent } from "@/lib/task-events";
 import { validateTaskPayload } from "@/lib/task-schema";
@@ -44,6 +45,16 @@ import { type GraphState, mergeGamificationTasks } from "./graph";
 import { extractPackages, packageSubtitle } from "./packages";
 import { openPackageOnCanvas } from "./packages-actions";
 import { type ChainsStore, useChainsStore } from "./store";
+import {
+  type ForeignId,
+  type TranslateTargets,
+  foreignIdText,
+  foreignIdsOf,
+  sourceGroupIds,
+  translateTaskIds,
+} from "./template-translate";
+import { countTemplateEdges, countTemplateLocalDrafts, countTemplateTasks } from "./templates";
+import { addTemplateToCanvas } from "./templates-actions";
 
 type ChainsState = Pick<ChainsStore, "canvas" | "catalog">;
 
@@ -243,7 +254,7 @@ export function briefForAgent(task: TaskLike): Record<string, unknown> {
 
 /** Чего не хватает черновику по сравнению с брифом — подсказки, не ошибки схемы. */
 export function draftWarnings(task: TaskLike, source: TaskLike, linked: boolean): string[] {
-  const out: string[] = [];
+  const out: string[] = foreignIdsOf(source).map(foreignIdText);
   const sequence = task.type === SEQUENCE_TASK_TYPE;
   const main = Array.isArray(task.serialized_main_actions) ? task.serialized_main_actions : [];
   if (!main.length) out.push("Нет целевых действий в основном блоке");
@@ -342,6 +353,10 @@ export function applyDraftPatch(
       if (key === "tag_id") delete next.tag;
     }
     changed.push(key);
+  }
+  // Поле задали заново — вопрос о его id из исходного проекта решён.
+  if (Array.isArray(full._foreignIds)) {
+    next._foreignIds = foreignIdsOf(full).filter((entry) => !changed.includes(entry.field));
   }
   return { full: next, conditions, changed, rejected };
 }
@@ -528,6 +543,14 @@ async function createDraftOnBackend(ctx: AgentContext, args: Record<string, unkn
   }
   const { built } = draftCheck(ctx, id);
   if (built.errors.length) return { ok: false, errors: built.errors };
+  const foreign = foreignIdsOf(built.task);
+  if (foreign.length) {
+    return {
+      ok: false,
+      errors: foreign.map(foreignIdText),
+      note: "Спроси пользователя (ask_user), чем заменить или убрать, и задай эти поля через update_draft",
+    };
+  }
 
   const plannerTaskId = (built.task._plannerTaskId as number | string | null | undefined) ?? null;
   const event = {
@@ -990,6 +1013,149 @@ async function openPackage(ctx: AgentContext, args: Record<string, unknown>) {
     load_errors: result.loadErrors,
     unresolved_links: result.unresolved,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Шаблоны канвы
+// ---------------------------------------------------------------------------
+
+async function listTemplates(ctx: AgentContext) {
+  const templates = await getDomainCanvasTemplates(ctx.domain);
+  return {
+    templates: templates.map((template) =>
+      compactValue({
+        id: template.id,
+        name: template.name,
+        tasks: countTemplateTasks(template),
+        links: countTemplateEdges(template),
+        local_drafts: countTemplateLocalDrafts(template),
+        source_domain: template.sourceDomain,
+        updated: template.updatedAt,
+      }),
+    ),
+    note: templates.length
+      ? undefined
+      : "У этого проекта нет шаблонов. Шаблон с другого проекта пользователь копирует сам: открыть тот проект → скопировать шаблон в этот",
+  };
+}
+
+/** Справочники для перевода id. Без настоящих списков обеих админок не переводим — гадать нельзя. */
+async function translateTargets(
+  ctx: AgentContext,
+  sourceDomain: string,
+  bodies: TaskLike[],
+): Promise<TranslateTargets> {
+  const { meta, conditionsSchema, countries } = ctx.refs;
+  if (!meta || conditionsSchema?.source !== "api") {
+    throw new ToolError(
+      "Шаблон с другого проекта, а справочники этой админки не загружены — id не перевести. Проверь вход в админку и повтори",
+    );
+  }
+  const ids = sourceGroupIds(bodies);
+  const sourceGroups = new Map<string, string>();
+  if (ids.length) {
+    const data = await graphicApiGet("/api/promohub-planner/groups", {
+      domain: sourceDomain,
+      ids: ids.join(","),
+      include_removed: true,
+    });
+    const items = isRecord(data) && Array.isArray(data.items) ? data.items : [];
+    for (const item of items.filter(isRecord)) {
+      sourceGroups.set(String(item.id), String(item.name ?? ""));
+    }
+  }
+  const options = buildActionFieldOptionsFromConditionsSchema(conditionsSchema);
+  const codes = (list: ReadonlyArray<{ id: string }> | undefined) =>
+    list && new Set(list.map((option) => option.id));
+  return {
+    tags: meta.tags,
+    bonuses: meta.bonuses,
+    groups: options.groups ?? [],
+    codes: {
+      game_categories: codes(options.game_categories),
+      payment_systems: codes(options.payment_systems),
+      dsl_tags: new Set(meta.dsl_tags),
+      countries_lists: countries?.source === "api" ? codes(countries.countriesLists) : undefined,
+    },
+    sourceGroups,
+  };
+}
+
+/** Одинаковые непереведённые id — одной строкой со списком черновиков: спрашивать о них один раз. */
+function groupForeignIds(bodies: Record<string, TaskLike>) {
+  const groups = new Map<string, ForeignId & { drafts: string[] }>();
+  for (const [draftId, body] of Object.entries(bodies)) {
+    for (const entry of foreignIdsOf(body)) {
+      const key = JSON.stringify([entry.field, entry.what, entry.id]);
+      const group = groups.get(key);
+      if (group) group.drafts.push(draftId);
+      else groups.set(key, { ...entry, drafts: [draftId] });
+    }
+  }
+  return [...groups.values()];
+}
+
+async function openTemplate(ctx: AgentContext, args: Record<string, unknown>) {
+  const template = (await getDomainCanvasTemplates(ctx.domain)).find(
+    (item) => item.id === String(args.template_id ?? ""),
+  );
+  if (!template) throw new ToolError("Нет такого шаблона — возьми id из list_templates");
+
+  const { canvas } = useChainsStore.getState();
+  const bodies = template.taskBodies ?? {};
+  const foreign = Boolean(template.sourceDomain && template.sourceDomain !== ctx.domain);
+  // Уже переведённые черновики (_foreignIds есть) повторно не переводим: id в них свои.
+  const toTranslate = foreign
+    ? Object.entries(bodies).filter(([id, body]) => !canvas[id] && !Array.isArray(body._foreignIds))
+    : [];
+  const translated: Record<string, TaskLike> = {};
+  if (toTranslate.length) {
+    const targets = await translateTargets(
+      ctx,
+      template.sourceDomain!,
+      toTranslate.map(([, body]) => body),
+    );
+    for (const [id, body] of toTranslate) {
+      const linksIn = template.edges.filter((edge) => String(edge.to) === id).length;
+      translated[id] = translateTaskIds(body, targets, linksIn);
+    }
+  }
+
+  const result = await addTemplateToCanvas(
+    { ...template, taskBodies: { ...bodies, ...translated } },
+    { ensureAuthenticated: ctx.ensureAuthenticated },
+  );
+  for (const id of [...result.drafts, ...result.fromBackend, ...result.alreadyOnCanvas]) {
+    ctx.scope?.add(id);
+  }
+  const unresolved = groupForeignIds(translated);
+  const untranslated = foreign
+    ? result.alreadyOnCanvas.filter(
+        (id) => canvas[id]?.localOnly && !Array.isArray(canvas[id]?.full?._foreignIds),
+      )
+    : [];
+  const notes = [
+    unresolved.length
+      ? "unresolved: этих id в текущем проекте не нашлось, из черновиков они убраны. Спроси пользователя (ask_user), чем заменить, и задай поле через update_draft — до этого черновик не создать"
+      : "",
+    untranslated.length
+      ? "already_untranslated открыты вручную, id в них с исходного проекта: сверь каждый с get_reference / find_options или попроси снять их с канвы и открой шаблон ещё раз"
+      : "",
+    toTranslate.length
+      ? "Даты, названия бонусов текстом и игры в условиях остались от исходного проекта — проверь"
+      : "",
+  ].filter(Boolean);
+  return compactValue({
+    template: template.name,
+    source_domain: template.sourceDomain,
+    new_drafts: result.drafts,
+    from_backend: result.fromBackend,
+    already_on_canvas: result.alreadyOnCanvas,
+    already_untranslated: untranslated,
+    missing: result.missing,
+    unresolved,
+    note: notes.join(". "),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1579,6 +1745,17 @@ export const AGENT_TOOLS: AgentToolDef[] = [
     { package_id: { type: "integer" } },
     ["package_id"],
   ),
+  tool(
+    "list_templates",
+    "Шаблоны канвы этого проекта: готовые наборы задач со связями, в том числе скопированные с других проектов (source_domain).",
+  ),
+  tool(
+    "open_template",
+    "Добавить шаблон на канву к тому, что там уже есть. У шаблона с другого проекта группы, теги и бонусы " +
+      "переводятся на текущий по точному названию; что не нашлось — в unresolved.",
+    { template_id: { type: "string", description: "id из list_templates" } },
+    ["template_id"],
+  ),
 ];
 
 export async function runAgentTool(
@@ -1621,6 +1798,10 @@ export async function runAgentTool(
       return listPackages(args);
     case "open_package":
       return openPackage(ctx, args);
+    case "list_templates":
+      return listTemplates(ctx);
+    case "open_template":
+      return openTemplate(ctx, args);
     default:
       throw new ToolError(`Нет инструмента ${name}`);
   }
@@ -1673,6 +1854,10 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
       return "Смотрю пакеты в графике";
     case "open_package":
       return `Открываю пакет #${String(args.package_id ?? "")}`;
+    case "list_templates":
+      return "Смотрю шаблоны проекта";
+    case "open_template":
+      return "Добавляю шаблон на канву";
     default:
       return name;
   }

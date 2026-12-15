@@ -61,6 +61,7 @@ const REFERENCE_TOOLS: ReadonlySet<string> = new Set([
   "read_doc",
   "find_examples",
   "list_packages",
+  "list_templates",
 ]);
 const STATE_TOOLS: ReadonlySet<string> = new Set(["get_draft", "list_drafts"]);
 /**
