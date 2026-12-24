@@ -156,10 +156,18 @@ async function refreshGraphicAccess(baseUrl: string, refreshToken: string): Prom
   return String(access);
 }
 
+/** Текст-сигнал «пароль верный, нужен код»: форма по нему показывает поле кода. */
+export const GRAPHIC_TOTP_PROMPT = "Введите код из приложения 2FA";
+
+/**
+ * Вход в два шага: пароль даёт одноразовый challenge_token, код 2FA меняет его на токены.
+ * Challenge не храним: форма шлёт пароль и код вместе, challenge каждый раз берётся новый.
+ */
 export async function loginGraphic(
   login: string,
   password: string,
   baseUrlInput = "",
+  code = "",
 ): Promise<GraphicStatus> {
   if (baseUrlInput) await saveGraphicBaseUrl(baseUrlInput);
   const baseUrl = await loadGraphicBaseUrl();
@@ -169,7 +177,20 @@ export async function loginGraphic(
     body: { username, password: String(password || "") },
   });
   if (!result.ok) throw new Error(formatGraphicError(result.status, result.data));
-  const data = isRecord(result.data) ? result.data : {};
+  let data = isRecord(result.data) ? result.data : {};
+  if (data.challenge_token) {
+    if (data.status === "totp_setup_required") {
+      throw new Error("Сначала подключите 2FA: войдите один раз в веб-версии Promo Graphic");
+    }
+    const totp = String(code || "").trim();
+    if (!totp) throw new Error(GRAPHIC_TOTP_PROMPT);
+    const verified = await rawFetch(baseUrl, "/api/auth/2fa/verify", {
+      method: "POST",
+      body: { challenge_token: data.challenge_token, code: totp },
+    });
+    if (!verified.ok) throw new Error(formatGraphicError(verified.status, verified.data));
+    data = isRecord(verified.data) ? verified.data : {};
+  }
   if (!data.access_token) throw new Error("Сервер не вернул access_token");
   const record: GraphicAuthRecord = {
     access_token: String(data.access_token),
@@ -240,6 +261,7 @@ export interface GraphicAuthPayload {
   op: "login" | "logout" | "status" | "setBaseUrl";
   login?: string;
   password?: string;
+  code?: string;
   baseUrl?: string;
 }
 
@@ -254,7 +276,12 @@ export async function handleGraphicAuthMessage(
 ): Promise<GraphicStatus | { ok: boolean; baseUrl?: string; error?: string }> {
   const op = payload?.op;
   if (op === "login") {
-    return loginGraphic(payload?.login ?? "", payload?.password ?? "", payload?.baseUrl ?? "");
+    return loginGraphic(
+      payload?.login ?? "",
+      payload?.password ?? "",
+      payload?.baseUrl ?? "",
+      payload?.code ?? "",
+    );
   }
   if (op === "logout") return logoutGraphic();
   if (op === "status") return getGraphicStatus();
@@ -303,6 +330,7 @@ export async function graphicLoginFromPage(
   login: string,
   password: string,
   baseUrl?: string,
+  code?: string,
 ): Promise<GraphicStatus> {
   const url = normalizeGraphicBaseUrl(baseUrl);
   const allowed = await ensureGraphicHostPermission(url);
@@ -313,6 +341,7 @@ export async function graphicLoginFromPage(
     op: "login",
     login,
     password,
+    code,
     baseUrl: url,
   });
 }

@@ -14,7 +14,7 @@ export interface GraphicState {
   status: GraphicStatus | null;
   busy: boolean;
   error: string;
-  login: (login: string, password: string, baseUrl: string) => Promise<boolean>;
+  login: (login: string, password: string, baseUrl: string, code?: string) => Promise<boolean>;
   logout: () => Promise<void>;
 }
 
@@ -50,19 +50,22 @@ export function useGraphic(): GraphicState {
     return () => browser.storage.onChanged.removeListener(onChanged);
   }, [refresh]);
 
-  const login = useCallback(async (loginValue: string, password: string, baseUrl: string) => {
-    setBusy(true);
-    setError("");
-    try {
-      setStatus(await graphicLoginFromPage(loginValue, password, baseUrl));
-      return true;
-    } catch (err) {
-      setError((err as Error)?.message || String(err));
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  }, []);
+  const login = useCallback(
+    async (loginValue: string, password: string, baseUrl: string, code?: string) => {
+      setBusy(true);
+      setError("");
+      try {
+        setStatus(await graphicLoginFromPage(loginValue, password, baseUrl, code));
+        return true;
+      } catch (err) {
+        setError((err as Error)?.message || String(err));
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [],
+  );
 
   const logout = useCallback(async () => {
     try {

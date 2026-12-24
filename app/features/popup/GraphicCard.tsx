@@ -4,7 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { GRAPHIC_DEFAULT_BASE_URL } from "@/lib/graphic-api";
+import { GRAPHIC_DEFAULT_BASE_URL, GRAPHIC_TOTP_PROMPT } from "@/lib/graphic-api";
 
 import { graphicHostLabel, graphicUserLabel, isGraphicConnectivityError } from "./labels";
 import type { GraphicState } from "./useGraphic";
@@ -34,11 +34,15 @@ function SessionView({ state }: { state: GraphicState }) {
 function LoginForm({ state }: { state: GraphicState }) {
   const [login, setLogin] = useState("");
   const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [serverOpened, setServerOpened] = useState(false);
   const [localError, setLocalError] = useState("");
   const loginRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
+  // Поле кода появляется, когда сервер ответил «нужен код 2FA», и остаётся до входа.
+  const [needsCode, setNeedsCode] = useState(false);
+  const showCode = needsCode || state.error === GRAPHIC_TOTP_PROMPT;
 
   const knownBaseUrl = state.status?.baseUrl || GRAPHIC_DEFAULT_BASE_URL;
   const effectiveBaseUrl = baseUrl || knownBaseUrl;
@@ -54,9 +58,18 @@ function LoginForm({ state }: { state: GraphicState }) {
       (trimmedLogin ? passwordRef : loginRef).current?.focus();
       return;
     }
+    if (showCode && !code.trim()) {
+      setLocalError(GRAPHIC_TOTP_PROMPT);
+      return;
+    }
     setLocalError("");
-    const ok = await state.login(trimmedLogin, password, effectiveBaseUrl);
-    if (ok) setPassword("");
+    if (showCode) setNeedsCode(true);
+    const ok = await state.login(trimmedLogin, password, effectiveBaseUrl, showCode ? code : "");
+    if (ok) {
+      setPassword("");
+      setCode("");
+      setNeedsCode(false);
+    }
   }
 
   return (
@@ -83,6 +96,19 @@ function LoginForm({ state }: { state: GraphicState }) {
           className="h-9"
         />
       </div>
+      {showCode ? (
+        <Input
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+          placeholder="Код 2FA или код восстановления"
+          autoComplete="one-time-code"
+          inputMode="numeric"
+          spellCheck={false}
+          autoFocus
+          aria-label="Код двухфакторной аутентификации"
+          className="h-9 font-mono"
+        />
+      ) : null}
       <details open={serverOpen} onToggle={(e) => setServerOpened(e.currentTarget.open)}>
         <summary className="cursor-pointer select-none text-caption text-muted-foreground">
           Сервер: <span className="font-mono">{graphicHostLabel(effectiveBaseUrl)}</span>
