@@ -6,6 +6,8 @@ import type { CanvasEdge, CanvasTask } from "./graph";
 
 export const CARD_W = 280;
 export const CARD_MIN_H = 150;
+/** Обычная высота карточки с датами и связями — пока React Flow её не измерил. */
+export const CARD_EST_H = 320;
 export const VERTICAL_GAP = 32;
 export const COL_GAP = 90;
 export const GRID_START_X = 40;

@@ -7,7 +7,7 @@ import {
   draftBodyWithCanvasLinks,
 } from "@/features/chains/graph";
 import {
-  CARD_MIN_H,
+  CARD_EST_H,
   CARD_W,
   COL_GAP,
   GRID_START_X,
@@ -72,7 +72,25 @@ describe("packages — раскладка", () => {
       .filter((p) => p.depth === 0)
       .map((p) => p.y)
       .sort((a, b) => a - b);
-    expect(col0).toEqual([origin.y, origin.y + CARD_MIN_H + VERTICAL_GAP]);
+    expect(col0).toEqual([origin.y, origin.y + CARD_EST_H + VERTICAL_GAP]);
+  });
+
+  it("planPackagePlacement: пары «задача → следующая» стоят в одном ряду, карточки не наезжают", () => {
+    // Одиночная задача в середине пакета не должна сдвигать пары под ней.
+    const placed = planPackagePlacement(
+      [
+        { id: 8, sort_order: 1 },
+        { id: 7, sort_order: 2, targeting: { prerequisite_task_id: 8 } },
+        { id: 19, sort_order: 3 },
+        { id: 10, sort_order: 4 },
+        { id: 9, sort_order: 5, targeting: { prerequisite_task_id: 10 } },
+      ],
+      { x: 0, y: 0 },
+    );
+    const y = Object.fromEntries(placed.map((p) => [p.task.id, p.y]));
+    expect(y[7]).toBe(y[8]);
+    expect(y[9]).toBe(y[10]);
+    expect([y[8], y[10], y[19]]).toEqual([0, 1, 2].map((r) => r * (CARD_EST_H + VERTICAL_GAP)));
   });
 
   it("nextStackOrigin под нижней карточкой", () => {

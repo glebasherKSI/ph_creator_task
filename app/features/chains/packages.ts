@@ -8,7 +8,7 @@ import {
 } from "@/lib/graphic-task-map";
 import { formatCardDate } from "@/lib/format";
 
-import { CARD_MIN_H, CARD_W, COL_GAP, GRID_START_X, GRID_START_Y, VERTICAL_GAP } from "./layout";
+import { CARD_EST_H, GRID_START_X, GRID_START_Y, VERTICAL_GAP, layoutLanes } from "./layout";
 
 export interface GraphicPackage {
   id: number | string;
@@ -78,7 +78,7 @@ export function nextStackOrigin(
 ): { x: number; y: number } {
   let y = GRID_START_Y;
   for (const [id, task] of Object.entries(canvas)) {
-    const bottom = task.y + (heights[id] ?? CARD_MIN_H) + VERTICAL_GAP;
+    const bottom = task.y + (heights[id] ?? CARD_EST_H) + VERTICAL_GAP;
     if (Number.isFinite(bottom) && bottom > y) y = bottom;
   }
   return { x: GRID_START_X, y };
@@ -93,24 +93,27 @@ export interface PlannedPlacement {
   phBackendId: number | null;
 }
 
-/** Порядок и позиции задач пакета: предшественники левее, колонки по глубине цепочки. */
+/** Порядок и позиции задач пакета: каждая цепочка — своей дорожкой, одиночные задачи внизу. */
 export function planPackagePlacement(
   tasks: PlannerTask[],
   origin: { x: number; y: number },
 ): PlannedPlacement[] {
   const ordered: OrderedPlannerTask[] = orderPlannerTasksByChain(tasks);
-  const rowsByDepth = new Map<number, number>();
-  return ordered.map(({ task, depth }) => {
-    const row = rowsByDepth.get(depth) ?? 0;
-    rowsByDepth.set(depth, row + 1);
-    return {
-      task,
-      depth,
-      x: origin.x + depth * (CARD_W + COL_GAP),
-      y: origin.y + row * (CARD_MIN_H + VERTICAL_GAP),
-      phBackendId: getPlannerPhBackendId(task),
-    };
+  // Номер в списке вместо id: дорожки идут в порядке пакета (sort_order).
+  const ids = ordered.map((_, index) => String(index));
+  const indexByPlannerId = new Map(ordered.map(({ task }, i) => [Number(task.id), String(i)]));
+  const edges = ordered.flatMap(({ task }, i) => {
+    const from = indexByPlannerId.get(getPlannerPrerequisiteId(task) ?? NaN);
+    return from === undefined ? [] : [{ from, to: String(i) }];
   });
+  const positions = layoutLanes(ids, edges, () => CARD_EST_H);
+  return ordered.map(({ task, depth }, i) => ({
+    task,
+    depth,
+    x: origin.x + positions[i]!.x - GRID_START_X,
+    y: origin.y + positions[i]!.y - GRID_START_Y,
+    phBackendId: getPlannerPhBackendId(task),
+  }));
 }
 
 export interface PlannerLink {
