@@ -150,6 +150,9 @@ describe("graphic-api helpers", () => {
   it("formatGraphicError", () => {
     expect(formatGraphicError(422, { detail: [{ msg: "a" }, "b"] })).toBe("HTTP 422: a; b");
     expect(formatGraphicError(500, null)).toBe("HTTP 500");
+    expect(formatGraphicError(504, "<html>\r\n<h1>504 Gateway Time-out</h1></html>")).toBe(
+      "HTTP 504",
+    );
     expect(formatGraphicError(undefined, "x")).toBe("x");
     expect(formatGraphicError(undefined, null)).toBe("Ошибка Graphic API");
   });

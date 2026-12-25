@@ -2,9 +2,23 @@
  * Шаги агента через бэк Promo Graphic: он добавляет инструкции и передаёт историю в OpenRouter.
  * Формат сообщений — OpenAI chat completions с tools; инструменты выполняет расширение.
  */
+import { errorMessage } from "@/lib/auth/errors";
 import { graphicApiGet, graphicApiPost, graphicApiPut } from "@/lib/graphic-api";
 
 const STEP_TIMEOUT_MS = 150_000;
+
+/**
+ * Запрос к модели с одним повтором, если ответил шлюз (nginx), а не бэк: код без пояснения.
+ * Повтор безопасен: шаг ничего не меняет, инструменты выполняет расширение после ответа.
+ */
+async function postToModel(path: string, body: unknown): Promise<unknown> {
+  try {
+    return await graphicApiPost(path, body, STEP_TIMEOUT_MS);
+  } catch (err) {
+    if (!/^HTTP 50[234]$/.test(errorMessage(err))) throw err;
+    return graphicApiPost(path, body, STEP_TIMEOUT_MS);
+  }
+}
 
 export interface AgentToolCall {
   id: string;
@@ -42,10 +56,9 @@ export async function agentStep(request: {
   messages: AgentMessage[];
   tools: AgentToolDef[];
 }): Promise<AgentStepReply> {
-  const data = (await graphicApiPost(
+  const data = (await postToModel(
     "/api/promohub-planner/agent/step",
     request,
-    STEP_TIMEOUT_MS,
   )) as Partial<AgentStepReply> | null;
   if (data?.message?.role !== "assistant") throw new Error("Агент не вернул ответ");
   return {
@@ -66,11 +79,10 @@ export async function agentStep(request: {
 
 /** Сводка хода работы: модель пересказывает историю, чтобы продолжить с ней в чистом окне. */
 export async function agentSummarize(runId: string, messages: AgentMessage[]): Promise<string> {
-  const data = (await graphicApiPost(
-    "/api/promohub-planner/agent/summarize",
-    { run_id: runId, messages },
-    STEP_TIMEOUT_MS,
-  )) as { summary?: unknown } | null;
+  const data = (await postToModel("/api/promohub-planner/agent/summarize", {
+    run_id: runId,
+    messages,
+  })) as { summary?: unknown } | null;
   const summary = String(data?.summary ?? "").trim();
   if (!summary) throw new Error("Сводка не получена");
   return summary;

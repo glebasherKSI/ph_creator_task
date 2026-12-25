@@ -114,8 +114,9 @@ export function formatGraphicError(status: number | undefined, data: unknown): s
         .filter(Boolean)
         .join("; ");
     } else if (raw != null) detail = JSON.stringify(raw);
-  } else if (data != null && String(data).trim()) {
-    detail = String(data);
+  } else if (data != null && !/^\s*</.test(String(data))) {
+    // HTML — страница ошибки nginx, а не ответ API: человеку и модели хватит кода
+    detail = String(data).trim();
   }
   if (status && detail) return `HTTP ${status}: ${detail}`;
   if (status) return `HTTP ${status}`;
