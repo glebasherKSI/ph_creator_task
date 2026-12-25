@@ -29,10 +29,12 @@ import {
   type GraphicPackage,
   collectPlannerLinks,
   extractPackageTasks,
+  isSameTask,
   nextStackOrigin,
   planPackagePlacement,
   plannerTaskLabel,
 } from "./packages";
+import { loadGraphicProjects } from "./package-export";
 import { type CatalogTask, useChainsStore } from "./store";
 
 export interface OpenPackageResult {
@@ -151,7 +153,20 @@ async function openPackage(
   if (linkedTasks.length && !domain) {
     throw new Error("Выберите домен админки — без него нельзя подгрузить задачи с ph_backend_id");
   }
-  if (linkedTasks.length) progress("Проверяю вход в админку…");
+  if (linkedTasks.length) {
+    // Список проектов не загрузился — не страшно: каждая задача ниже сверяется сама.
+    const projects = await loadGraphicProjects().catch(() => []);
+    const code = String(pkg?.project_code ?? "").trim();
+    const adminDomain = projects.find(
+      (p) => p.code.toLowerCase() === code.toLowerCase(),
+    )?.admin_domain;
+    if (adminDomain && adminDomain !== domain) {
+      throw new Error(
+        `Пакет проекта ${code} создан в админке ${adminDomain}, а выбрана ${domain}. Переключите домен и откройте пакет снова`,
+      );
+    }
+    progress("Проверяю вход в админку…");
+  }
   if (linkedTasks.length && !(await ensureAuthenticated(domain))) {
     throw new Error("Вход не выполнен — задачи с бэка не загружены");
   }
@@ -178,6 +193,7 @@ async function openPackage(
   const newCatalog: Record<string, CatalogTask> = {};
   const backendTotal = placements.filter((p) => p.phBackendId != null).length;
   let backendDone = 0;
+  let foreignTasks = false;
   for (const p of placements) {
     const { task } = p;
     if (p.phBackendId != null) {
@@ -185,6 +201,10 @@ async function openPackage(
       progress(`с бэка #${backendId} · ${plannerTaskLabel(task, "")}`, backendDone++, backendTotal);
       try {
         const backendTask = await fetchTask(domain, backendId);
+        if (!isSameTask(task, backendTask)) {
+          foreignTasks = true;
+          throw new Error(`в ${domain} под этим номером другая задача — «${backendTask.name}»`);
+        }
         const body = mergeBackendTaskWithPlannerBrief(backendTask, task);
         const existing = useChainsStore.getState().canvas[backendId];
         newCanvas[backendId] = {
@@ -252,7 +272,8 @@ async function openPackage(
         prereq = outside.get(link.prereqPlannerId) ?? null;
       }
       const backendId = getPlannerPhBackendId(prereq);
-      sourceId = backendId != null ? String(backendId) : null;
+      // Номера из другой админки: связь по ним указала бы на чужую задачу.
+      sourceId = backendId != null && !foreignTasks ? String(backendId) : null;
       if (!sourceId) {
         const prereqLabel = plannerTaskLabel(prereq, `задача графика #${link.prereqPlannerId}`);
         result.unresolved.push(`${prereqLabel} → ${link.targetLabel}`);

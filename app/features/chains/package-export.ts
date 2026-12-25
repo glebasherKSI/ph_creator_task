@@ -26,6 +26,8 @@ export interface GraphicProject {
   id: number;
   code: string;
   display_name: string;
+  /** Хост админки PromoHub проекта; null — в «Проектах» графика не указан. */
+  admin_domain?: string | null;
 }
 
 export type ImportMode = "update" | "skip";

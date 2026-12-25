@@ -130,6 +130,27 @@ export function plannerTaskLabel(task: PlannerTask | null | undefined, fallback:
   return String(task?.name_backend || task?.name_internal || fallback);
 }
 
+/**
+ * Та ли задача пришла с бэка: id уникален только внутри одной админки, в другой под ним чужая.
+ * Хватает совпадения идентификатора или названия — одно из них могли поменять.
+ */
+export function isSameTask(
+  planner: PlannerTask,
+  backend: { name?: unknown; frontend_identifier?: unknown },
+): boolean {
+  const norm = (value: unknown) =>
+    String(value ?? "")
+      .trim()
+      .toLowerCase();
+  const identifier = norm(planner.frontend_identifier);
+  const names = [planner.name_backend, planner.name_internal].map(norm).filter(Boolean);
+  if (!identifier && !names.length) return true;
+  return (
+    (!!identifier && identifier === norm(backend.frontend_identifier)) ||
+    names.includes(norm(backend.name))
+  );
+}
+
 /** Связи «предшественник → задача» из графика для задач, попавших на канву. */
 export function collectPlannerLinks(
   placements: ReadonlyArray<PlannedPlacement>,
